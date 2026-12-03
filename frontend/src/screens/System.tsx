@@ -1,5 +1,7 @@
+"use client";
+
 import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useParams } from "../lib/navigation";
 import { ago, api, readError } from "../api/client";
 
 type Snapshot = {
@@ -9,6 +11,7 @@ type Snapshot = {
   queue: { pending: number; dead: number; done: number; ingestion_active: number; lag_seconds: number };
   latency: { p50_ms: number; p95_ms: number; samples: number };
   cache: { hits: number; misses: number; ratio: number | null };
+  models?: { model: string; count: number }[];
   tokens: { used: number; used_today: number; quota: number };
   freshness: { indexed: number; total: number };
   stream: { page_id: string; title: string; status: string; chunk_count: number; vector_ready: boolean; error: string | null; updated_at: string | null }[];
@@ -103,6 +106,11 @@ export function System() {
             <p className="text-xs text-stone-500">{data?.worker.healthy ? "Heartbeat current" : "No recent heartbeat"} · {ago(data?.worker.seen_at)}</p>
             <p className="text-xs text-stone-400">{data?.worker.detail}</p>
             <p className="mt-2 text-xs text-stone-400">Circuit {data?.circuit_open ? "open" : "closed"} · tokens today {data?.tokens.used_today ?? 0}</p>
+            <p className="mt-3 text-xs text-stone-400">Models today</p>
+            {(data?.models ?? []).length === 0 && <p className="text-xs text-stone-500">No AI calls yet.</p>}
+            {(data?.models ?? []).map((item) => (
+              <p key={item.model} className="text-xs text-stone-600">{item.model} · {item.count}</p>
+            ))}
           </div>
         </section>
       </div>

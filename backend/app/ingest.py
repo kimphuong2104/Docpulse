@@ -16,6 +16,7 @@ from app.config import (
 )
 from app.db import connect
 from app.parsing import DoclingDocumentParser
+from app.tracing import span
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -39,8 +40,9 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
         ]
         delay = 30.0
         for attempt in range(8):
-            with httpx.Client(timeout=120.0) as client:
-                resp = client.post(url, json={"requests": requests_payload})
+            with span("embed.http", provider="gemini", count=len(texts)):
+                with httpx.Client(timeout=120.0) as client:
+                    resp = client.post(url, json={"requests": requests_payload})
             if resp.status_code in (429, 503) and attempt < 7:
                 wait = delay
                 match = re.search(r'retryDelay"\s*:\s*"(\d+)', resp.text)
@@ -64,20 +66,20 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
 
     # Mặc định theo chuẩn OpenAI-compatible embeddings endpoint (OpenAI / OpenRouter)
     base_url = os.getenv("EMBEDDING_BASE_URL", "https://api.openai.com/v1").rstrip("/")
-    with httpx.Client(timeout=120.0) as client:
-        resp = client.post(
-            f"{base_url}/embeddings",
-            headers={
-                "Authorization": f"Bearer {EMBEDDING_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json={"model": EMBEDDING_MODEL, "input": texts},
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        # Sắp xếp đúng theo index nếu API trả về không theo thứ tự
-        items = sorted(data["data"], key=lambda x: x["index"])
-        return [item["embedding"] for item in items]
+    with span("embed.http", provider=EMBEDDING_PROVIDER, count=len(texts)):
+        with httpx.Client(timeout=120.0) as client:
+            resp = client.post(
+                f"{base_url}/embeddings",
+                headers={
+                    "Authorization": f"Bearer {EMBEDDING_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={"model": EMBEDDING_MODEL, "input": texts},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            items = sorted(data["data"], key=lambda x: x["index"])
+            return [item["embedding"] for item in items]
 
 
 def to_pgvector_literal(vec: list[float]) -> str:
@@ -284,6 +286,10 @@ def _store_document(
             file_hash,
             len(chunks),
         )
+
+
+def sections_from_file(path: str) -> list[tuple[int | None, str]]:
+    return _get_parser().sections(Path(path))
 
 
 def ingest_pdf_file(

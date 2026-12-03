@@ -1,5 +1,7 @@
+"use client";
+
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useNavigate, useParams } from "../lib/navigation";
 import { api, readError } from "../api/client";
 
 type Match = {

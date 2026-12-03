@@ -11,11 +11,23 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
+from app.accounts import PlatformError
 from app.config import MAX_UPLOAD_MB
 from app.db import connect
 from app.documents import delete_document, list_documents
-from app.jobs import accept_upload, allow_upload, file_sha256, get_job, iter_job_events, list_jobs, replay_job
+from app.jobs import (
+    accept_upload,
+    allow_upload,
+    complete_corpus_upload,
+    file_sha256,
+    get_job,
+    iter_job_events,
+    list_jobs,
+    prepare_corpus_upload,
+    replay_job,
+)
 from app.pages import (
     VersionConflict,
     ask_page,
@@ -38,6 +50,7 @@ from app.schemas import (
     SessionDetail,
     SessionItem,
 )
+from app.tracing import current_trace_id, init_tracing
 from app.realtime import bind_loop, start_listener, stop_listener
 from app.routes_platform import router as platform_router
 from app.sessions import answer_in_session, create_session, delete_session, get_session, list_sessions
@@ -64,7 +77,8 @@ app.include_router(platform_router)
 @app.middleware("http")
 async def trace_requests(request: Request, call_next):
     request_id = request.headers.get("x-request-id") or str(uuid.uuid4())
-    request.state.trace_id = request_id
+    trace_id = current_trace_id() or request_id
+    request.state.trace_id = trace_id
     started = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Request-Id"] = request_id
@@ -72,7 +86,8 @@ async def trace_requests(request: Request, call_next):
         print(
             json.dumps(
                 {
-                    "trace_id": request_id,
+                    "trace_id": trace_id,
+                    "request_id": request_id,
                     "method": request.method,
                     "path": request.url.path,
                     "status": response.status_code,
@@ -124,8 +139,14 @@ async def ingest_endpoint(
     file: UploadFile = File(...),
     namespace: str = Form(default="default"),
 ) -> dict[str, Any]:
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ định dạng file .pdf")
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Thiếu tên file.")
+    try:
+        from app.files import _filename
+
+        _filename(file.filename)
+    except PlatformError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
 
     client_key = request.client.host if request.client else "unknown"
     try:
@@ -154,15 +175,42 @@ async def ingest_endpoint(
                 detail=f"File vượt quá giới hạn {MAX_UPLOAD_MB}MB (kích thước: {size_mb:.2f}MB)",
             )
         file_hash = file_sha256(Path(tmp_path))
-        return accept_upload(Path(tmp_path), file.filename, namespace, file_hash)
+        return accept_upload(Path(tmp_path), file.filename, namespace, file_hash, getattr(request.state, "trace_id", None))
     except HTTPException:
         raise
+    except PlatformError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Lỗi khi nhận file: {exc}") from exc
     finally:
         await file.close()
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+class CorpusTicket(BaseModel):
+    filename: str = Field(min_length=1, max_length=240)
+    byte_size: int = Field(gt=0)
+    namespace: str = "default"
+
+
+@app.post("/ingest/upload-url")
+def ingest_upload_url(payload: CorpusTicket) -> dict[str, Any]:
+    try:
+        return prepare_corpus_upload(payload.filename, payload.byte_size, payload.namespace)
+    except PlatformError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+
+
+@app.post("/ingest/{job_id}/complete")
+def ingest_complete(job_id: str, request: Request) -> dict[str, Any]:
+    try:
+        job = complete_corpus_upload(_parse_session_id(job_id), getattr(request.state, "trace_id", None))
+    except PlatformError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.detail) from exc
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy job.")
+    return job
 
 
 @app.get("/jobs")
@@ -176,6 +224,16 @@ def read_job(job_id: str) -> dict[str, Any]:
     if not job:
         raise HTTPException(status_code=404, detail="Không tìm thấy job.")
     return job
+
+
+@app.get("/jobs/{job_id}/url")
+def job_download_url(job_id: str) -> dict[str, Any]:
+    job = get_job(_parse_session_id(job_id))
+    if not job or not job.get("object_key") or not job.get("upload_ready"):
+        raise HTTPException(status_code=404, detail="File chưa có trên kho object.")
+    from app.storage import presign_get
+
+    return {"url": presign_get(job["object_key"]), "expires_in": 900, "filename": job["filename"]}
 
 
 @app.get("/jobs/{job_id}/events")
@@ -335,3 +393,6 @@ def query_endpoint(payload: QueryRequest) -> dict[str, Any]:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Lỗi truy vấn RAG: {exc}") from exc
+
+
+init_tracing("docpulse-api", app)

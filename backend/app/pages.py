@@ -335,7 +335,7 @@ def save_blocks(
         text = str(content.get("text") or "")[:20000]
         rows = content.get("rows") if isinstance(content.get("rows"), list) else []
         file_id = _uuid_or_blank(content.get("file_id"))
-        kind = content.get("kind") if content.get("kind") in {"pdf", "markdown"} else ""
+        kind = content.get("kind") if content.get("kind") in {"pdf", "markdown", "docx", "pptx"} else ""
         status = content.get("status") if content.get("status") in {"queued", "parsing", "indexing", "indexed", "failed"} else ""
         safe_rows = []
         for row in rows[:100]:

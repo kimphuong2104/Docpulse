@@ -1,5 +1,7 @@
+"use client";
+
 import { FormEvent, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "../lib/navigation";
 import { readError, saveSession } from "../api/client";
 
 export function Auth({ mode }: { mode: "login" | "register" }) {

@@ -240,7 +240,7 @@ def _seed(cur, workspace_id: str, user_id: str, trace_id: str) -> None:
             [
                 _block(
                     "paragraph",
-                    "Saving a page commits the blocks and a page.index.requested outbox row in the same PostgreSQL transaction. The worker claims that row with FOR UPDATE SKIP LOCKED.",
+                    "Saving a page commits the blocks and a page.index.requested outbox row in the same PostgreSQL transaction. A relay publishes that row to RabbitMQ, and the worker consumes it.",
                 ),
                 _block(
                     "heading2",

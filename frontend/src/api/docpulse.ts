@@ -36,10 +36,22 @@ export async function deleteDocument(id: number): Promise<void> {
 }
 
 export async function ingestPdf(file: File, namespace: string): Promise<IngestJob> {
-  const data = new FormData();
-  data.append("file", file);
-  data.append("namespace", namespace || "default");
-  const response = await fetch("/api/ingest", { method: "POST", body: data });
+  const ticketResponse = await fetch("/api/ingest/upload-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ filename: file.name, byte_size: file.size, namespace: namespace || "default" }),
+  });
+  if (!ticketResponse.ok) throw new Error(await readError(ticketResponse));
+  const ticket = (await ticketResponse.json()) as { job_id: string; upload_url: string };
+  await new Promise<void>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", ticket.upload_url);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error("Không tải được file lên kho.")));
+    xhr.onerror = () => reject(new Error("Không tải được file lên kho."));
+    xhr.send(file);
+  });
+  const response = await fetch(`/api/ingest/${ticket.job_id}/complete`, { method: "POST" });
   if (!response.ok) throw new Error(await readError(response));
   return (await response.json()) as IngestJob;
 }

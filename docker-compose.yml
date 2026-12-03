@@ -8,7 +8,7 @@ services:
       POSTGRES_PASSWORD: 123456789
       POSTGRES_DB: docpulse_mvp
     ports:
-      - "5433:5432"
+      - "${POSTGRES_PORT:-5435}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./backend/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
@@ -17,6 +17,92 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: docpulse_rabbit
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-docpulse}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-docpulse}
+    ports:
+      - "${RABBITMQ_PORT:-5672}:5672"
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: docpulse_redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: docpulse_jaeger
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "${JAEGER_UI_PORT:-16686}:16686"
+
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:8cde9032435b9e5c99e2b19a72307e42ee733c8f7e00c918752a146564acae0e
+    container_name: docpulse_minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-docpulse}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-docpulse-secret}
+      MINIO_API_CORS_ALLOW_ORIGIN: "*"
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+
+  minio-init:
+    image: docpulse-api:latest
+    container_name: docpulse_minio_init
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-docpulse}:${POSTGRES_PASSWORD:-docpulse_secret}@db:5432/${POSTGRES_DB:-docpulse_mvp}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_PUBLIC_ENDPOINT: localhost:${MINIO_API_PORT:-9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-docpulse}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-docpulse-secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-docpulse-files}
+      MINIO_SECURE: "0"
+    command:
+      - python
+      - -c
+      - |
+        import time
+        from app.storage import ensure_bucket
+        last = None
+        for _ in range(30):
+            try:
+                ensure_bucket()
+                raise SystemExit(0)
+            except Exception as exc:
+                last = exc
+                time.sleep(2)
+        raise SystemExit(str(last))
+    volumes:
+      - ./backend/app:/app/app:ro
+    depends_on:
+      - minio
+    restart: "no"
 
   api:
     image: docpulse-api:latest
@@ -30,6 +116,17 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-docpulse}:${POSTGRES_PASSWORD:-docpulse_secret}@db:5432/${POSTGRES_DB:-docpulse_mvp}
       UPLOAD_DIR: /data/uploads
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-docpulse}:${RABBITMQ_PASSWORD:-docpulse}@rabbitmq:5672/%2F
+      REDIS_URL: redis://redis:6379/0
+      OTEL_ENABLED: ${OTEL_ENABLED:-1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: docpulse-api
+      MINIO_ENDPOINT: minio:9000
+      MINIO_PUBLIC_ENDPOINT: localhost:${MINIO_API_PORT:-9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-docpulse}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-docpulse-secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-docpulse-files}
+      MINIO_SECURE: "0"
     ports:
       - "${API_PORT:-8000}:8000"
     volumes:
@@ -38,6 +135,14 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
 
   worker:
     image: docpulse-api:latest
@@ -49,18 +154,40 @@ services:
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-docpulse}:${POSTGRES_PASSWORD:-docpulse_secret}@db:5432/${POSTGRES_DB:-docpulse_mvp}
       UPLOAD_DIR: /data/uploads
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-docpulse}:${RABBITMQ_PASSWORD:-docpulse}@rabbitmq:5672/%2F
+      REDIS_URL: redis://redis:6379/0
+      OTEL_ENABLED: ${OTEL_ENABLED:-1}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4317
+      OTEL_SERVICE_NAME: docpulse-worker
+      MINIO_ENDPOINT: minio:9000
+      MINIO_PUBLIC_ENDPOINT: localhost:${MINIO_API_PORT:-9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-docpulse}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-docpulse-secret}
+      MINIO_BUCKET: ${MINIO_BUCKET:-docpulse-files}
+      MINIO_SECURE: "0"
     volumes:
       - ./backend/app:/app/app:ro
       - ./data/uploads:/data/uploads
     depends_on:
       db:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
 
   web:
     build:
       context: ./frontend
     container_name: docpulse_web
     restart: unless-stopped
+    environment:
+      PORT: "3000"
+      HOSTNAME: "0.0.0.0"
     ports:
       - "${WEB_PORT:-8088}:80"
     depends_on:
@@ -68,3 +195,4 @@ services:
 
 volumes:
   pgdata:
+  minio_data:

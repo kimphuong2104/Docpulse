@@ -1,5 +1,7 @@
+"use client";
+
 import { useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "../lib/navigation";
 import { Search } from "lucide-react";
 import { ago, api, greeting, readError } from "../api/client";
 import { SearchModal } from "../app/SearchModal";

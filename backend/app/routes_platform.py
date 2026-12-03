@@ -1,5 +1,7 @@
 """HTTP và WebSocket cho workspace đã đăng nhập."""
 
+import asyncio
+import base64
 import json
 import uuid
 from typing import Any
@@ -31,10 +33,11 @@ from app.accounts import (
     user_from_api_key,
     user_from_token,
 )
-from app.files import accept_file, read_file
+from app.files import accept_file, complete_upload, download_url, prepare_upload, read_file
 from app.indexing import replay_event
 from app.pages import VersionConflict, save_blocks
-from app.realtime import join, leave
+from app.realtime import broadcast_frame, join, leave
+from app.yjs_store import apply_page_update, page_state
 from app.runtime import iter_ai, search, telemetry
 
 router = APIRouter()
@@ -83,6 +86,7 @@ class AiBody(BaseModel):
     page_id: str | None = None
     scope: str = "workspace"
     attachment_page_ids: list[str] = Field(default_factory=list, max_length=8)
+    mode: str = "answer"
 
 
 def _trace(request: Request) -> str:
@@ -250,6 +254,63 @@ def workspace_blocks(
         raise HTTPException(status_code=409, detail="Trang đã được lưu ở một phiên khác.") from exc
 
 
+class UploadTicket(BaseModel):
+    filename: str = Field(min_length=1, max_length=240)
+    byte_size: int = Field(gt=0)
+    mime_type: str = ""
+    mode: str = "import"
+    page_id: str | None = None
+
+
+@router.post("/workspaces/{slug}/files/upload-url")
+def workspace_upload_url(
+    slug: str,
+    payload: UploadTicket,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    try:
+        ticket = prepare_upload(
+            _actor(authorization, x_api_key)["id"],
+            slug,
+            filename=payload.filename,
+            byte_size=payload.byte_size,
+            mime_type=payload.mime_type,
+            mode=payload.mode,
+            page_id=payload.page_id,
+        )
+    except PlatformError as exc:
+        _raise(exc)
+    return {"file_id": ticket["file_id"], "upload_url": ticket["upload_url"], "expires_in": ticket["expires_in"]}
+
+
+@router.post("/workspaces/{slug}/files/{file_id}/complete")
+def workspace_upload_complete(
+    slug: str,
+    file_id: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    try:
+        return complete_upload(_actor(authorization, x_api_key)["id"], slug, file_id, _trace(request))
+    except PlatformError as exc:
+        _raise(exc)
+
+
+@router.get("/workspaces/{slug}/files/{file_id}/url")
+def workspace_file_url(
+    slug: str,
+    file_id: str,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, Any]:
+    try:
+        return download_url(_actor(authorization, x_api_key)["id"], slug, file_id)
+    except PlatformError as exc:
+        _raise(exc)
+
+
 @router.post("/workspaces/{slug}/files", status_code=201)
 async def workspace_upload(
     slug: str,
@@ -323,6 +384,7 @@ def workspace_ai(
                 page_id=payload.page_id,
                 scope=payload.scope,
                 extra_page_ids=payload.attachment_page_ids,
+                mode=payload.mode if payload.mode in {"answer", "edit"} else "answer",
             ):
                 yield f"event: {item['event']}\ndata: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
         except PlatformError as exc:
@@ -358,6 +420,13 @@ def workspace_replay(
         user = _actor(authorization, x_api_key)
         workspace = require_workspace(user["id"], slug, write=True)
         replayed = replay_event(workspace["id"], event_id)
+        if replayed:
+            try:
+                from app.broker import publish_existing
+
+                publish_existing(replayed["id"])
+            except Exception as exc:
+                print({"msg": "replay_publish_failed", "detail": str(exc)[:180]}, flush=True)
     except PlatformError as exc:
         _raise(exc)
     if not replayed:
@@ -474,18 +543,54 @@ async def page_socket(socket: WebSocket, slug: str, page_id: str) -> None:
     try:
         hello = await socket.receive_json()
         user = user_from_token(str(hello.get("token") or ""))
-        require_workspace(user["id"], slug)
+        workspace = require_workspace(user["id"], slug)
         read_workspace_page(user["id"], slug, page_id)
     except Exception:
         await socket.send_json({"type": "error", "detail": "Không mở được kênh trang."})
         await socket.close(code=4401)
         return
+    can_write = workspace["role"] != "viewer"
     await join(page_id, socket)
-    await socket.send_json({"type": "ready", "page_id": page_id})
     try:
+        state = page_state(page_id)
+        await socket.send_json(
+            {
+                "type": "ready",
+                "page_id": page_id,
+                "yjs": base64.b64encode(state).decode() if state else "",
+            }
+        )
         while True:
-            message = await socket.receive_json()
+            incoming = await socket.receive()
+            if incoming.get("type") == "websocket.disconnect":
+                break
+            payload = incoming.get("bytes")
+            if payload:
+                frame = bytes(payload)
+                if not frame:
+                    continue
+                if frame[0] == 1:
+                    await broadcast_frame(page_id, frame, exclude=socket)
+                    continue
+                if frame[0] != 0 or not can_write:
+                    continue
+                merged = await asyncio.to_thread(
+                    apply_page_update,
+                    page_id,
+                    workspace["id"],
+                    frame[1:],
+                    user["id"],
+                )
+                if merged:
+                    await broadcast_frame(page_id, frame, exclude=socket)
+                continue
+            text = incoming.get("text")
+            if not text:
+                continue
+            message = json.loads(text)
             if message.get("type") == "ping":
                 await socket.send_json({"type": "pong"})
     except Exception:
+        pass
+    finally:
         await leave(page_id, socket)

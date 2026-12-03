@@ -37,6 +37,7 @@ export function CitationList({ citations, activeId }: CitationListProps) {
             <p className="text-xs text-stone-500">
               {item.filename || "Không rõ file"}
               {item.heading_path ? ` · ${item.heading_path}` : ""}
+              {item.pdf_page ? ` · PDF page ${item.pdf_page}` : ""}
             </p>
             {item.content && (
               <p className="mt-2 whitespace-pre-wrap text-sm leading-6 text-stone-800">{item.content}</p>

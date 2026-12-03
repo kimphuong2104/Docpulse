@@ -1,5 +1,7 @@
+"use client";
+
 import { FormEvent, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams } from "../lib/navigation";
 import { ago, api, loadSession, readError } from "../api/client";
 
 type Member = { id: string; display_name: string; email: string; role: string; joined_at: string | null };

@@ -30,6 +30,7 @@ class CitationItem(BaseModel):
     filename: str | None = None
     chunk_index: int | None = None
     heading_path: str | None = None
+    pdf_page: int | None = None
     content: str | None = None
     is_hit: bool = True
     score: float = 0.0

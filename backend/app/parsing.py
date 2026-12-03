@@ -4,7 +4,13 @@ from pathlib import Path
 
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
-from docling.document_converter import DocumentConverter, PdfFormatOption
+from docling.document_converter import (
+    DocumentConverter,
+    MarkdownFormatOption,
+    PdfFormatOption,
+    PowerpointFormatOption,
+    WordFormatOption,
+)
 
 
 @dataclass
@@ -28,9 +34,13 @@ class DoclingDocumentParser:
         )
 
         self.converter = DocumentConverter(
+            allowed_formats=[InputFormat.PDF, InputFormat.DOCX, InputFormat.PPTX, InputFormat.MD],
             format_options={
-                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)
-            }
+                InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+                InputFormat.DOCX: WordFormatOption(),
+                InputFormat.PPTX: PowerpointFormatOption(),
+                InputFormat.MD: MarkdownFormatOption(),
+            },
         )
 
     @staticmethod
@@ -41,35 +51,43 @@ class DoclingDocumentParser:
                 hasher.update(chunk)
         return hasher.hexdigest()
 
+    def sections(self, file_path: Path) -> list[tuple[int | None, str]]:
+        result = self.converter.convert(str(file_path))
+        document = result.document
+        pages = getattr(document, "pages", {}) or {}
+        numbers: list[int] = []
+        for key in pages:
+            try:
+                numbers.append(int(key))
+            except (TypeError, ValueError):
+                continue
+        numbers = sorted(set(numbers))
+        found: list[tuple[int | None, str]] = []
+        for number in numbers[:40]:
+            text = document.export_to_markdown(page_no=number).strip()
+            if text:
+                found.append((number, text[:8000]))
+        if found:
+            return found
+        whole = document.export_to_markdown().strip()
+        if whole:
+            return [(None, whole[:20000])]
+        return []
+
     def parse(self, file_path_str: str) -> ParsedDocument:
         file_path = Path(file_path_str)
         if not file_path.exists() or not file_path.is_file():
             raise FileNotFoundError(f"Không tìm thấy file: {file_path}")
 
         file_hash = self.compute_sha256(file_path)
-        ext = file_path.suffix.lower()
-
-        # Nếu là .md hoặc .txt thuần thì đọc trực tiếp cho nhanh, không cần qua Docling PDF pipeline
-        if ext in {".md", ".txt"}:
-            markdown_text = file_path.read_text(encoding="utf-8")
-            return ParsedDocument(
-                filename=file_path.name,
-                file_hash=file_hash,
-                markdown=markdown_text,
-                num_pages=None,
-            )
-
-        conv_result = self.converter.convert(str(file_path))
-        markdown_text = conv_result.document.export_to_markdown()
-
-        # Lấy số trang nếu có thông tin từ input/pages
-        num_pages = None
-        if hasattr(conv_result, "input") and getattr(conv_result.input, "page_count", None):
-            num_pages = conv_result.input.page_count
-
+        parts = self.sections(file_path)
+        if not parts:
+            raise ValueError(f"Không đọc được chữ trong file: {file_path.name}")
+        markdown_text = "\n\n".join(text for _, text in parts)
+        page_numbers = [number for number, _ in parts if number]
         return ParsedDocument(
             filename=file_path.name,
             file_hash=file_hash,
             markdown=markdown_text,
-            num_pages=num_pages,
+            num_pages=max(page_numbers) if page_numbers else None,
         )

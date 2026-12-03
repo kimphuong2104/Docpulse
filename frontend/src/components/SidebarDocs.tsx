@@ -72,8 +72,10 @@ export function SidebarDocs({
 
   function acceptFile(file: File | undefined) {
     if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".pdf")) {
-      setLocalError("Chỉ nhận file PDF.");
+    const lower = file.name.toLowerCase();
+    const allowed = [".pdf", ".docx", ".pptx", ".md", ".markdown"].some((ext) => lower.endsWith(ext));
+    if (!allowed) {
+      setLocalError("Chỉ nhận file PDF, Word, PowerPoint hoặc Markdown.");
       return;
     }
     if (file.size > MAX_BYTES) {
@@ -106,13 +108,13 @@ export function SidebarDocs({
           }`}
         >
           <Upload size={18} />
-          Kéo thả file PDF vào đây
+          Kéo thả PDF, Word, PowerPoint hoặc Markdown
           <span className="text-xs text-stone-400">Tối đa 25MB</span>
         </button>
         <input
           ref={inputRef}
           type="file"
-          accept="application/pdf,.pdf"
+          accept=".pdf,.docx,.pptx,.md,.markdown"
           className="hidden"
           onChange={(event) => {
             acceptFile(event.target.files?.[0]);

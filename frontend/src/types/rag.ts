@@ -14,6 +14,7 @@ export interface CitationItem {
   filename: string | null;
   chunk_index: number | null;
   heading_path: string | null;
+  pdf_page?: number | null;
   content: string | null;
   is_hit: boolean;
   score: number;

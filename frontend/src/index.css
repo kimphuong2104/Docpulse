@@ -6,6 +6,73 @@ body,
   height: 100%;
 }
 
+.docpulse-editor {
+  outline: none;
+  min-height: 240px;
+}
+
+.docpulse-editor h1 {
+  font-size: 1.8rem;
+  font-weight: 650;
+}
+
+.docpulse-editor h2 {
+  font-size: 1.4rem;
+  font-weight: 650;
+}
+
+.docpulse-editor h3 {
+  font-size: 1.15rem;
+  font-weight: 650;
+}
+
+.docpulse-editor p {
+  margin: 0.35rem 0;
+  line-height: 1.7;
+}
+
+.docpulse-editor ul,
+.docpulse-editor ol {
+  padding-left: 1.25rem;
+}
+
+.docpulse-editor ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+}
+
+.docpulse-editor blockquote {
+  margin: 0.5rem 0;
+  border-left: 3px solid #d9d6e5;
+  padding-left: 0.75rem;
+  color: #57534e;
+}
+
+.docpulse-editor pre {
+  border-radius: 12px;
+  background: #1c1b29;
+  color: #f5f3ff;
+  padding: 0.75rem 1rem;
+}
+
+.docpulse-editor aside {
+  border-radius: 12px;
+  background: #f6f5fb;
+  padding: 0.6rem 0.8rem;
+}
+
+.docpulse-editor hr {
+  margin: 1rem 0;
+  border: none;
+  border-top: 1px solid #eceaf3;
+}
+
+.collaboration-cursor__caret {
+  margin-left: -1px;
+  border-left: 2px solid;
+  position: relative;
+}
+
 body {
   margin: 0;
   font-family: Inter, ui-sans-serif, system-ui, sans-serif;

@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from psycopg import errors
+from psycopg.types.json import Json
 
-from app.config import UPLOAD_DIR
+from app.config import UPLOAD_DIR, MAX_UPLOAD_MB
+from app.accounts import PlatformError
 from app.db import connect
 
 TERMINAL = {"ready", "failed", "duplicate"}
@@ -18,7 +20,8 @@ _RATE: dict[str, list[float]] = {}
 
 _COLUMNS = """
     id, filename, namespace, status, stage, progress, attempt, max_attempts,
-    idempotency_key, file_path, document_id, chunk_count, error, created_at, updated_at
+    idempotency_key, file_path, document_id, chunk_count, error, created_at, updated_at,
+    object_key, mime_type, upload_ready
 """
 
 
@@ -39,6 +42,9 @@ def _row_to_job(row: tuple) -> dict[str, Any]:
         "error": row[12],
         "created_at": row[13].isoformat() if row[13] else None,
         "updated_at": row[14].isoformat() if row[14] else None,
+        "object_key": row[15] if len(row) > 15 else None,
+        "mime_type": row[16] if len(row) > 16 else None,
+        "upload_ready": bool(row[17]) if len(row) > 17 else True,
     }
 
 
@@ -108,7 +114,38 @@ def _insert_job(cur, **fields) -> dict[str, Any]:
     return _row_to_job(cur.fetchone())
 
 
-def accept_upload(source: Path, filename: str, namespace: str, file_hash: str) -> dict[str, Any]:
+def document_exists(file_hash: str) -> bool:
+    if not file_hash:
+        return False
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM documents WHERE file_hash = %s", (file_hash,))
+            return cur.fetchone() is not None
+
+
+def claim_job_by_id(job_id: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE ingestion_jobs AS job
+                SET status = 'parsing',
+                    stage = 'parsing',
+                    progress = 10,
+                    attempt = job.attempt + 1,
+                    error = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE job.id = %s::uuid AND job.status = 'pending' AND job.upload_ready = TRUE
+                RETURNING {_COLUMNS}
+                """,
+                (job_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return _row_to_job(row) if row else None
+
+
+def accept_upload(source: Path, filename: str, namespace: str, file_hash: str, trace_id: str | None = None) -> dict[str, Any]:
     """Ghi job. File đã có trong kho thì kết thúc ngay, không xếp hàng."""
     namespace = namespace.strip() or "default"
     job_id = str(uuid.uuid4())
@@ -154,6 +191,10 @@ def accept_upload(source: Path, filename: str, namespace: str, file_hash: str) -
                     return found
 
             shutil.copyfile(source, destination)
+            from app.storage import put_bytes
+
+            object_key = f"corpus/{namespace}/{job_id}/{Path(filename).name}"
+            put_bytes(object_key, destination.read_bytes(), "application/octet-stream")
             try:
                 job = _insert_job(
                     cur,
@@ -168,6 +209,30 @@ def accept_upload(source: Path, filename: str, namespace: str, file_hash: str) -
                     document_id=None,
                     chunk_count=None,
                     error=None,
+                )
+                cur.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET object_key = %s, upload_ready = TRUE, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid
+                    """,
+                    (object_key, job_id),
+                )
+                job["object_key"] = object_key
+                from app.indexing import enqueue_event
+
+                enqueue_event(
+                    cur,
+                    event_type="document.ingest.requested",
+                    aggregate_id=job_id,
+                    idempotency_key=f"document.ingest:{job_id}",
+                    payload={
+                        "job_id": job_id,
+                        "file_hash": file_hash,
+                        "namespace": namespace,
+                        "filename": filename,
+                    },
+                    trace_id=trace_id or job_id,
                 )
             except errors.UniqueViolation:
                 conn.rollback()
@@ -220,6 +285,7 @@ def claim_job() -> dict[str, Any] | None:
                 WITH picked AS (
                     SELECT id FROM ingestion_jobs
                     WHERE status = 'pending'
+                      AND upload_ready = TRUE
                       AND next_run_at <= CURRENT_TIMESTAMP
                     ORDER BY created_at
                     FOR UPDATE SKIP LOCKED
@@ -264,7 +330,12 @@ def replay_job(job_id: str) -> dict[str, Any] | None:
     job = get_job(job_id)
     if not job or job["status"] != "failed":
         return None
-    if not job["file_path"] or not Path(job["file_path"]).exists():
+    if job.get("object_key"):
+        from app.storage import exists
+
+        if not exists(job["object_key"]):
+            return update_job(job_id, error="Object không còn trong kho để chạy lại.")
+    elif not job["file_path"] or not Path(job["file_path"]).exists():
         return update_job(job_id, error="File tạm không còn để chạy lại.")
     with connect() as conn:
         with conn.cursor() as cur:
@@ -280,7 +351,168 @@ def replay_job(job_id: str) -> dict[str, Any] | None:
             )
             row = cur.fetchone()
         conn.commit()
-    return _row_to_job(row) if row else None
+    job = _row_to_job(row) if row else None
+    if job:
+        _republish_document(job, "replay")
+    return job
+
+
+def _republish_document(job: dict[str, Any], trace_id: str) -> None:
+    from app.tracing import capture_traceparent
+
+    payload = {
+        "job_id": job["id"],
+        "file_hash": job["idempotency_key"],
+        "namespace": job["namespace"],
+        "filename": job["filename"],
+    }
+    parent = capture_traceparent()
+    if parent:
+        payload["traceparent"] = parent
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO outbox_events (
+                    event_type, aggregate_id, idempotency_key, payload, trace_id, status, attempt, published_at
+                )
+                VALUES ('document.ingest.requested', %s, %s, %s, %s, 'pending', 0, NULL)
+                ON CONFLICT (idempotency_key) DO UPDATE SET
+                    status = 'pending',
+                    attempt = 0,
+                    last_error = NULL,
+                    published_at = NULL,
+                    next_run_at = CURRENT_TIMESTAMP,
+                    payload = EXCLUDED.payload,
+                    trace_id = EXCLUDED.trace_id,
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id::text
+                """,
+                (job["id"], f"document.ingest:{job['id']}", Json(payload), trace_id),
+            )
+            event_id = cur.fetchone()[0]
+        conn.commit()
+    from app.broker import publish_existing
+
+    publish_existing(event_id)
+
+
+def materialize_job(job: dict[str, Any]) -> tuple[str, bool]:
+    key = str(job.get("object_key") or "")
+    if key:
+        from app.storage import download
+
+        return download(key, Path(str(job.get("filename") or "file")).suffix), True
+    return str(job.get("file_path") or ""), False
+
+
+def prepare_corpus_upload(filename: str, byte_size: int, namespace: str) -> dict[str, Any]:
+    from app.files import _filename, _object_name
+    from app.storage import presign_put
+
+    namespace = namespace.strip() or "default"
+    name, _kind = _filename(filename)
+    if byte_size <= 0:
+        raise PlatformError(400, "File trống.")
+    if byte_size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise PlatformError(413, f"File vượt quá {MAX_UPLOAD_MB}MB.")
+    job_id = str(uuid.uuid4())
+    object_key = f"corpus/{namespace}/{job_id}/{_object_name(name)}"
+    with connect() as conn:
+        with conn.cursor() as cur:
+            _insert_job(
+                cur,
+                id=job_id,
+                filename=name,
+                namespace=namespace,
+                status="pending",
+                stage="awaiting_upload",
+                progress=0,
+                idempotency_key=f"upload:{job_id}",
+                file_path=object_key,
+                document_id=None,
+                chunk_count=None,
+                error=None,
+            )
+            cur.execute(
+                """
+                UPDATE ingestion_jobs
+                SET object_key = %s, upload_ready = FALSE, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s::uuid
+                """,
+                (object_key, job_id),
+            )
+        conn.commit()
+    return {"job_id": job_id, "upload_url": presign_put(object_key), "expires_in": 900}
+
+
+def complete_corpus_upload(job_id: str, trace_id: str | None = None) -> dict[str, Any] | None:
+    from app.indexing import enqueue_event
+    from app.storage import stat_and_hash
+
+    job = get_job(job_id)
+    if not job:
+        return None
+    if job.get("upload_ready"):
+        return job
+    if not job.get("object_key"):
+        return None
+    size, digest = stat_and_hash(job["object_key"])
+    if size <= 0 or size > MAX_UPLOAD_MB * 1024 * 1024:
+        raise PlatformError(413, f"File trống hoặc vượt quá {MAX_UPLOAD_MB}MB.")
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM documents WHERE file_hash = %s", (digest,))
+            existing = cur.fetchone()
+            if existing:
+                cur.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET status = 'duplicate', stage = 'already_indexed', progress = 100,
+                        idempotency_key = %s, upload_ready = TRUE, document_id = %s,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid
+                    RETURNING id
+                    """,
+                    (digest, existing[0], job_id),
+                )
+                conn.commit()
+                return get_job(job_id)
+            try:
+                cur.execute(
+                    """
+                    UPDATE ingestion_jobs
+                    SET idempotency_key = %s, upload_ready = TRUE, stage = 'queued',
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid AND upload_ready = FALSE
+                    """,
+                    (digest, job_id),
+                )
+            except errors.UniqueViolation:
+                conn.rollback()
+                return update_job(
+                    job_id,
+                    status="duplicate",
+                    stage="already_indexed",
+                    progress=100,
+                    upload_ready=True,
+                    error=None,
+                )
+            enqueue_event(
+                cur,
+                event_type="document.ingest.requested",
+                aggregate_id=job_id,
+                idempotency_key=f"document.ingest:{job_id}",
+                payload={
+                    "job_id": job_id,
+                    "file_hash": digest,
+                    "namespace": job["namespace"],
+                    "filename": job["filename"],
+                },
+                trace_id=trace_id or job_id,
+            )
+        conn.commit()
+    return get_job(job_id)
 
 
 def iter_job_events(job_id: str):

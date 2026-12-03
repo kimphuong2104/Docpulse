@@ -1,6 +1,5 @@
 """Tìm kiếm có lọc quyền, câu trả lời AI theo đoạn đã truy xuất, và số liệu vận hành."""
 
-import hashlib
 import json
 import re
 import time
@@ -11,9 +10,13 @@ import httpx
 
 from app.accounts import PlatformError, consume_rate, require_workspace
 from app.config import EMBEDDING_API_KEY, EMBEDDING_DIM, EMBEDDING_MODEL, LLM_API_KEY, LLM_MODEL
+from app.routing import choose_model
+from app.semantic_cache import lookup as cache_lookup
+from app.semantic_cache import remember as cache_remember
 from app.db import connect
 from app.realtime import room_snapshot
 from app.security import redact
+from app.tracing import span
 
 _failures = 0
 _open_until = 0.0
@@ -247,6 +250,8 @@ def search(
     page_id: str | None,
     scope: str,
     extra_page_ids: list[str] | None = None,
+    vector: list[float] | None = None,
+    skip_embed: bool = False,
 ) -> dict[str, Any]:
     workspace = require_workspace(user_id, slug)
     cleaned = " ".join(query.split())
@@ -258,7 +263,8 @@ def search(
         with conn.cursor() as cur:
             page_ids = _page_ids(cur, workspace["id"], scope, page_id, extra_page_ids)
             matches = _keyword_hits(cur, workspace["id"], page_ids, cleaned)
-            vector = _embed_once(cleaned)
+            if vector is None and not skip_embed:
+                vector = _embed_once(cleaned)
             if vector is not None:
                 try:
                     dense = _vector_hits(cur, workspace["id"], page_ids, vector)
@@ -268,7 +274,14 @@ def search(
                 if dense:
                     matches = _rrf(matches, dense)
                     mode = "hybrid"
-    return {"query": cleaned, "mode": mode, "scope": scope if scope in {"page", "children", "workspace"} else "workspace", "matches": matches}
+    return {
+        "query": cleaned,
+        "mode": mode,
+        "scope": scope if scope in {"page", "children", "workspace"} else "workspace",
+        "matches": matches,
+        "page_ids": page_ids,
+        "vector": vector,
+    }
 
 
 def _quota_left(workspace_id: str, quota: int) -> int:
@@ -282,6 +295,15 @@ def _quota_left(workspace_id: str, quota: int) -> int:
     return quota - used
 
 
+def _guard(user_id: str, slug: str) -> dict[str, Any]:
+    workspace = require_workspace(user_id, slug)
+    if not consume_rate(f"ai:{user_id}", 15):
+        raise PlatformError(429, "Quá nhiều yêu cầu AI trong một phút.")
+    if _quota_left(workspace["id"], workspace["token_quota"]) <= 0:
+        raise PlatformError(429, "Workspace đã dùng hết hạn mức token.")
+    return workspace
+
+
 def _passages(
     user_id: str,
     slug: str,
@@ -290,61 +312,67 @@ def _passages(
     scope: str,
     extra_page_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    workspace = require_workspace(user_id, slug)
-    if not consume_rate(f"ai:{user_id}", 15):
-        raise PlatformError(429, "Quá nhiều yêu cầu AI trong một phút.")
-    remaining = _quota_left(workspace["id"], workspace["token_quota"])
-    if remaining <= 0:
-        raise PlatformError(429, "Workspace đã dùng hết hạn mức token.")
-    found = search(user_id, slug, prompt, page_id=page_id, scope=scope, extra_page_ids=extra_page_ids)
-    passages = found["matches"][:5]
-    cache_key = hashlib.sha256(
-        f"{workspace['id']}|{prompt}|{json.dumps([item['snippet'] for item in passages], ensure_ascii=False)}".encode()
-    ).hexdigest()
-    cached = None
+    workspace = _guard(user_id, slug)
+    scope_name = scope if scope in {"page", "children", "workspace"} else "workspace"
     with connect() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT answer FROM ai_cache
-                WHERE cache_key = %s AND created_at > CURRENT_TIMESTAMP - INTERVAL '1 day'
-                """,
-                (cache_key,),
-            )
-            row = cur.fetchone()
-            cached = row[0] if row else None
+            page_ids = _page_ids(cur, workspace["id"], scope_name, page_id, extra_page_ids)
+    vector = _embed_once(prompt)
+    cached = cache_lookup(workspace["id"], page_ids, vector) if vector else None
+    if cached:
+        return {
+            "user_id": user_id,
+            "workspace": workspace,
+            "prompt": prompt,
+            "mode": "cache",
+            "scope": scope_name,
+            "passages": [],
+            "page_ids": page_ids,
+            "vector": vector,
+            "cached": cached,
+        }
+    found = search(
+        user_id,
+        slug,
+        prompt,
+        page_id=page_id,
+        scope=scope,
+        extra_page_ids=extra_page_ids,
+        vector=vector,
+        skip_embed=True,
+    )
     return {
         "user_id": user_id,
         "workspace": workspace,
         "prompt": prompt,
         "mode": found["mode"],
-        "passages": passages,
-        "cache_key": cache_key,
-        "cached": cached,
-        "remaining": remaining,
+        "scope": found["scope"],
+        "passages": found["matches"][:5],
+        "page_ids": found.get("page_ids") or page_ids,
+        "vector": vector,
+        "cached": None,
     }
 
 
-def _record(prepared: dict[str, Any], *, tokens: int, latency_ms: int, cache_hit: bool, ok: bool, answer: str) -> None:
-    workspace_id = prepared["workspace"]["id"]
+def _record(
+    prepared: dict[str, Any],
+    *,
+    tokens: int,
+    latency_ms: int,
+    cache_hit: bool,
+    ok: bool,
+    answer: str,
+    model: str,
+) -> None:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO usage_events (workspace_id, user_id, kind, tokens, latency_ms, cache_hit, ok)
-                VALUES (%s::uuid, %s::uuid, 'ai', %s, %s, %s, %s)
+                INSERT INTO usage_events (workspace_id, user_id, kind, tokens, latency_ms, cache_hit, ok, model)
+                VALUES (%s::uuid, %s::uuid, 'ai', %s, %s, %s, %s, %s)
                 """,
-                (workspace_id, prepared["user_id"], tokens, latency_ms, cache_hit, ok),
+                (prepared["workspace"]["id"], prepared["user_id"], tokens, latency_ms, cache_hit, ok, model),
             )
-            if ok and answer and not cache_hit:
-                cur.execute(
-                    """
-                    INSERT INTO ai_cache (cache_key, workspace_id, answer)
-                    VALUES (%s, %s::uuid, %s)
-                    ON CONFLICT (cache_key) DO UPDATE SET answer = EXCLUDED.answer, created_at = CURRENT_TIMESTAMP
-                    """,
-                    (prepared["cache_key"], workspace_id, answer[:8000]),
-                )
         conn.commit()
 
 
@@ -359,6 +387,194 @@ def _chunk_text(obj: dict[str, Any]) -> tuple[str, int | None]:
     return text, int(total) if total else None
 
 
+def _sources(passages: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]]]:
+    citations: list[dict[str, Any]] = []
+    blocks: list[str] = []
+    for index, item in enumerate(passages, start=1):
+        cited = _citation(item)
+        cited["source_id"] = index
+        citations.append(cited)
+        page = f" · PDF page {cited['pdf_page']}" if cited.get("pdf_page") else ""
+        blocks.append(f"[Nguồn {index}] {item['title']}{page}\n{item['snippet']}")
+    return "\n\n".join(blocks), citations
+
+
+def _complete(model: str, system: str, user_prompt: str) -> tuple[str, int, str]:
+    chosen = model
+    with span("llm.generate", model=chosen):
+        with httpx.Client(timeout=40.0) as client:
+            response = client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent",
+                params={"key": LLM_API_KEY},
+                json={
+                    "systemInstruction": {"parts": [{"text": system}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                    "generationConfig": {"temperature": 0.1},
+                },
+            )
+            if response.status_code == 404 and chosen != LLM_MODEL:
+                chosen = LLM_MODEL
+                response = client.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:generateContent",
+                    params={"key": LLM_API_KEY},
+                    json={
+                        "systemInstruction": {"parts": [{"text": system}]},
+                        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                        "generationConfig": {"temperature": 0.1},
+                    },
+                )
+            if response.status_code >= 400:
+                body = redact(response.text)
+                raise RuntimeError(f"LLM HTTP {response.status_code}: {body}")
+    text, usage = _chunk_text(response.json())
+    return text.strip(), int(usage or 0), chosen
+
+
+def _proposals(raw: str, blocks: list[dict[str, str]]) -> list[dict[str, str]]:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if not match:
+            return []
+        try:
+            payload = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return []
+    known = {item["id"]: item["text"] for item in blocks}
+    found: list[dict[str, str]] = []
+    for item in payload.get("proposals") or []:
+        if not isinstance(item, dict):
+            continue
+        block_id = str(item.get("block_id") or "")
+        after = str(item.get("after") or "")
+        if block_id not in known or not after.strip() or after == known[block_id]:
+            continue
+        found.append(
+            {
+                "block_id": block_id,
+                "before": known[block_id],
+                "after": after[:8000],
+                "reason": str(item.get("reason") or "")[:500],
+            }
+        )
+        if len(found) >= 20:
+            break
+    return found
+
+
+def _editable_blocks(workspace_id: str, page_id: str | None) -> list[dict[str, str]]:
+    if not page_id:
+        raise PlatformError(400, "Đề xuất sửa block cần trang đang mở.")
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT b.id::text, b.block_type, b.content
+                FROM workspace_blocks b
+                JOIN workspace_pages p ON p.id = b.page_id
+                WHERE b.page_id = %s::uuid AND p.workspace_id = %s::uuid AND p.archived = FALSE
+                ORDER BY b.position
+                """,
+                (page_id, workspace_id),
+            )
+            rows = cur.fetchall()
+    blocks: list[dict[str, str]] = []
+    for row in rows:
+        content = row[2] if isinstance(row[2], dict) else {}
+        if row[1] in {"file", "database"} or content.get("source") == "tasks" or content.get("pdf_page"):
+            continue
+        text = str(content.get("text") or "")
+        if not text.strip():
+            continue
+        blocks.append({"id": row[0], "type": row[1], "text": text})
+    return blocks
+
+
+def _iter_edit(
+    user_id: str,
+    slug: str,
+    prompt: str,
+    page_id: str | None,
+) -> Iterator[dict[str, Any]]:
+    workspace = _guard(user_id, slug)
+    blocks = _editable_blocks(workspace["id"], page_id)
+    started = time.perf_counter()
+    model, route = choose_model(prompt, mode="edit", passage_count=0, scope="page", attachment_count=0)
+    prepared = {"user_id": user_id, "workspace": workspace}
+    yield {"event": "status", "data": {"stage": "edit", "mode": route, "matches": len(blocks)}}
+    if not blocks:
+        answer = "Trang đang mở không có block chữ để đề xuất sửa."
+        latency = int((time.perf_counter() - started) * 1000)
+        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=True, answer=answer, model=model)
+        yield {"event": "token", "data": {"text": answer}}
+        yield {"event": "done", "data": _done(answer, model, route, latency, latency, 0, [], False, proposals=[])}
+        return
+    catalog = json.dumps(
+        [{"block_id": item["id"], "type": item["type"], "text": item["text"][:2000]} for item in blocks],
+        ensure_ascii=False,
+    )
+    system = (
+        "You propose edits to the open blocks. Return JSON only, with this shape: "
+        "{\"proposals\":[{\"block_id\":\"...\",\"after\":\"...\",\"reason\":\"...\"}]}. "
+        "Copy block_id exactly. Include a block only when the request asks to change it. "
+        "The after field is the full replacement text. Do not wrap the JSON in markdown."
+    )
+    user_prompt = f"BLOCKS:\n{catalog}\n\nREQUEST:\n{prompt.strip()}"
+    try:
+        raw, tokens, model = _complete(model, system, user_prompt)
+        proposals = _proposals(raw, blocks)
+    except Exception as exc:
+        _circuit_failure()
+        latency = int((time.perf_counter() - started) * 1000)
+        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=False, answer="", model=model)
+        yield {"event": "error", "data": {"detail": redact(str(exc))}}
+        return
+    _circuit_success()
+    if not tokens:
+        tokens = max(1, len(raw) // 4)
+    answer = f"Đề xuất {len(proposals)} chỉnh sửa." if proposals else "Không có block nào cần đổi theo yêu cầu này."
+    latency = int((time.perf_counter() - started) * 1000)
+    _record(prepared, tokens=tokens, latency_ms=latency, cache_hit=False, ok=True, answer=answer, model=model)
+    yield {"event": "token", "data": {"text": answer}}
+    yield {"event": "done", "data": _done(answer, model, route, latency, latency, tokens, [], True, proposals=proposals)}
+
+
+def _done(
+    answer: str,
+    model: str,
+    route: str,
+    latency: int,
+    ttft: int,
+    tokens: int,
+    citations: list[dict[str, Any]],
+    grounded: bool,
+    *,
+    cache_hit: bool = False,
+    similarity: float | None = None,
+    proposals: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "answer": answer,
+        "cache_hit": cache_hit,
+        "model": model,
+        "route": route,
+        "latency_ms": latency,
+        "ttft_ms": ttft,
+        "tokens": tokens,
+        "citations": citations,
+        "grounded": grounded,
+        "proposals": proposals or [],
+    }
+    if similarity is not None:
+        payload["similarity"] = similarity
+    return payload
+
+
 def iter_ai(
     user_id: str,
     slug: str,
@@ -367,100 +583,115 @@ def iter_ai(
     page_id: str | None,
     scope: str,
     extra_page_ids: list[str] | None = None,
+    mode: str = "answer",
 ) -> Iterator[dict[str, Any]]:
+    if mode == "edit":
+        yield from _iter_edit(user_id, slug, prompt.strip(), page_id)
+        return
     prepared = _passages(user_id, slug, prompt.strip(), page_id, scope, extra_page_ids)
     passages = prepared["passages"]
     started = time.perf_counter()
-    yield {"event": "status", "data": {"stage": "retrieve", "mode": prepared["mode"], "matches": len(passages)}}
-    citations = [_citation(item) for item in passages]
+    match_count = len(prepared["cached"]["citations"]) if prepared.get("cached") else len(passages)
+    yield {"event": "status", "data": {"stage": "retrieve", "mode": prepared["mode"], "matches": match_count}}
     if prepared["cached"]:
-        answer = prepared["cached"]
+        hit = prepared["cached"]
+        answer = hit["answer"]
+        citations = hit.get("citations") or []
+        model = hit.get("model") or LLM_MODEL
         latency = int((time.perf_counter() - started) * 1000)
-        _record(prepared, tokens=0, latency_ms=latency, cache_hit=True, ok=True, answer=answer)
+        _record(prepared, tokens=0, latency_ms=latency, cache_hit=True, ok=True, answer=answer, model=model)
         yield {"event": "token", "data": {"text": answer}}
         yield {
             "event": "done",
-            "data": {
-                "answer": answer,
-                "cache_hit": True,
-                "model": LLM_MODEL,
-                "latency_ms": latency,
-                "ttft_ms": latency,
-                "tokens": 0,
-                "citations": citations,
-                "grounded": bool(passages),
-            },
+            "data": _done(
+                answer,
+                model,
+                "cache",
+                latency,
+                latency,
+                0,
+                citations,
+                bool(citations),
+                cache_hit=True,
+                similarity=hit.get("similarity"),
+            ),
         }
         return
+    context, citations = _sources(passages)
+    model, route = choose_model(
+        prompt,
+        mode="answer",
+        passage_count=len(passages),
+        scope=prepared["scope"],
+        attachment_count=len(extra_page_ids or []),
+    )
     if not passages:
         answer = "Không có đoạn nào trong workspace khớp câu này sau khi lọc theo quyền của bạn."
         latency = int((time.perf_counter() - started) * 1000)
-        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=True, answer=answer)
+        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=True, answer=answer, model=model)
         yield {"event": "token", "data": {"text": answer}}
-        yield {
-            "event": "done",
-            "data": {
-                "answer": answer,
-                "cache_hit": False,
-                "model": LLM_MODEL,
-                "latency_ms": latency,
-                "ttft_ms": latency,
-                "tokens": 0,
-                "citations": [],
-                "grounded": False,
-            },
-        }
+        yield {"event": "done", "data": _done(answer, model, route, latency, latency, 0, [], False)}
         return
     if _circuit_open():
         yield {"event": "error", "data": {"detail": "Mạch AI đang mở sau vài lỗi liên tiếp. Thử lại sau một phút."}}
         return
-    context = "\n\n".join(f"[{index}] {item['title']}\n{item['snippet']}" for index, item in enumerate(passages, start=1))
     system = (
-        "Answer only from the numbered passages. "
-        "If they do not contain the answer, say that the indexed pages do not include it. "
+        "Answer only from the passages labeled [Nguồn 1], [Nguồn 2], and so on. "
+        "Every claim taken from a passage must end with that exact label, for example [Nguồn 1]. "
+        "Use only labels that appear in the passages. "
+        "If the passages do not contain the answer, say so and do not invent a label. "
         "Do not invent metrics, names, or mechanisms. Use the same language as the question."
     )
     user_prompt = f"PASSAGES:\n{context}\n\nQUESTION:\n{prompt.strip()}"
     pieces: list[str] = []
     tokens = 0
     ttft_ms: int | None = None
+    attempts = [model] if model == LLM_MODEL else [model, LLM_MODEL]
     try:
-        with httpx.Client(timeout=40.0) as client:
-            with client.stream(
-                "POST",
-                f"https://generativelanguage.googleapis.com/v1beta/models/{LLM_MODEL}:streamGenerateContent",
-                params={"alt": "sse", "key": LLM_API_KEY},
-                json={
-                    "systemInstruction": {"parts": [{"text": system}]},
-                    "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                    "generationConfig": {"temperature": 0.2},
-                },
-            ) as response:
-                if response.status_code >= 400:
-                    body = redact(response.read().decode("utf-8", errors="replace"))
-                    raise RuntimeError(f"LLM HTTP {response.status_code}: {body}")
-                for line in response.iter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    raw = line[5:].strip()
-                    if not raw or raw == "[DONE]":
-                        continue
-                    obj = json.loads(raw)
-                    text, usage = _chunk_text(obj)
-                    if usage:
-                        tokens = usage
-                    if not text:
-                        continue
-                    if ttft_ms is None:
-                        ttft_ms = int((time.perf_counter() - started) * 1000)
-                    pieces.append(text)
-                    yield {"event": "token", "data": {"text": text}}
+        for chosen in attempts:
+            pieces = []
+            tokens = 0
+            ttft_ms = None
+            model = chosen
+            with span("llm.generate", model=chosen):
+                with httpx.Client(timeout=40.0) as client:
+                    with client.stream(
+                        "POST",
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{chosen}:streamGenerateContent",
+                        params={"alt": "sse", "key": LLM_API_KEY},
+                        json={
+                            "systemInstruction": {"parts": [{"text": system}]},
+                            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                            "generationConfig": {"temperature": 0.2},
+                        },
+                    ) as response:
+                        if response.status_code == 404 and chosen != attempts[-1]:
+                            continue
+                        if response.status_code >= 400:
+                            body = redact(response.read().decode("utf-8", errors="replace"))
+                            raise RuntimeError(f"LLM HTTP {response.status_code}: {body}")
+                        for line in response.iter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw or raw == "[DONE]":
+                                continue
+                            obj = json.loads(raw)
+                            text, usage = _chunk_text(obj)
+                            if usage:
+                                tokens = usage
+                            if not text:
+                                continue
+                            if ttft_ms is None:
+                                ttft_ms = int((time.perf_counter() - started) * 1000)
+                            pieces.append(text)
+                            yield {"event": "token", "data": {"text": text}}
+            break
     except Exception as exc:
         _circuit_failure()
-        message = redact(str(exc))
         latency = int((time.perf_counter() - started) * 1000)
-        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=False, answer="")
-        yield {"event": "error", "data": {"detail": message}}
+        _record(prepared, tokens=0, latency_ms=latency, cache_hit=False, ok=False, answer="", model=model)
+        yield {"event": "error", "data": {"detail": redact(str(exc))}}
         return
     answer = "".join(pieces).strip()
     if not answer:
@@ -471,19 +702,21 @@ def iter_ai(
     if not tokens:
         tokens = max(1, len(answer) // 4)
     latency = int((time.perf_counter() - started) * 1000)
-    _record(prepared, tokens=tokens, latency_ms=latency, cache_hit=False, ok=True, answer=answer)
+    _record(prepared, tokens=tokens, latency_ms=latency, cache_hit=False, ok=True, answer=answer, model=model)
+    if prepared.get("vector"):
+        cache_remember(prepared["workspace"]["id"], prepared["page_ids"], prepared["vector"], answer, citations, model)
     yield {
         "event": "done",
-        "data": {
-            "answer": answer,
-            "cache_hit": False,
-            "model": LLM_MODEL,
-            "latency_ms": latency,
-            "ttft_ms": ttft_ms if ttft_ms is not None else latency,
-            "tokens": tokens,
-            "citations": citations,
-            "grounded": True,
-        },
+        "data": _done(
+            answer,
+            model,
+            route,
+            latency,
+            ttft_ms if ttft_ms is not None else latency,
+            tokens,
+            citations,
+            True,
+        ),
     }
 
 
@@ -601,6 +834,18 @@ def telemetry(user_id: str, slug: str) -> dict[str, Any]:
             )
             used_total = int(cur.fetchone()[0])
             cur.execute(
+                """
+                SELECT COALESCE(NULLIF(model, ''), 'unknown'), COUNT(*)
+                FROM usage_events
+                WHERE workspace_id = %s::uuid AND kind = 'ai'
+                  AND created_at > CURRENT_TIMESTAMP - INTERVAL '1 day'
+                GROUP BY 1
+                ORDER BY 2 DESC
+                """,
+                (workspace_id,),
+            )
+            models = [{"model": row[0], "count": int(row[1])} for row in cur.fetchall()]
+            cur.execute(
                 "SELECT seen_at, detail FROM worker_heartbeats WHERE name = 'docpulse_worker'"
             )
             beat = cur.fetchone()
@@ -641,6 +886,7 @@ def telemetry(user_id: str, slug: str) -> dict[str, Any]:
         },
         "latency": {"p50_ms": round(float(stats[0]), 1), "p95_ms": round(float(stats[1]), 1), "samples": int(stats[2])},
         "cache": {"hits": hits, "misses": misses, "ratio": round(hits / samples, 4) if samples else None},
+        "models": models,
         "tokens": {"used": used_total, "used_today": int(stats[5]), "quota": workspace["token_quota"]},
         "freshness": {"indexed": indexed, "total": len(stream)},
         "stream": stream,

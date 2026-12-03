@@ -1,3 +1,4 @@
+import re
 from typing import Any
 
 from google import genai
@@ -19,6 +20,9 @@ def _format_source_label(idx: int, ch: dict[str, Any]) -> str:
     ]
     if heading:
         parts.append(f"Section: {heading}")
+    page = re.search(r"PDF page (\d+)", str(ch.get("content") or ""))
+    if page:
+        parts.append(f"PDF page {page.group(1)}")
     return " | ".join(parts)
 
 
@@ -43,6 +47,7 @@ def generate_answer_grounded(
     for idx, ch in enumerate(chunks, start=1):
         meta = as_metadata(ch.get("metadata"))
         source_blocks.append(f"[{_format_source_label(idx, ch)}]\n{ch['content']}")
+        page_match = re.search(r"PDF page (\d+)", str(ch.get("content") or ""))
         citations.append(
             {
                 "source_id": idx,
@@ -51,6 +56,7 @@ def generate_answer_grounded(
                 "filename": ch.get("filename"),
                 "chunk_index": ch.get("chunk_index"),
                 "heading_path": meta.get("heading_path"),
+                "pdf_page": int(page_match.group(1)) if page_match else None,
                 "content": ch.get("content"),
                 "is_hit": bool(ch.get("is_hit", True)),
                 "score": round(float(ch.get("score", 0.0)), 6),

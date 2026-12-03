@@ -84,6 +84,9 @@ CREATE TABLE IF NOT EXISTS ingestion_jobs (
     chunk_count INT,
     error TEXT,
     next_run_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    object_key TEXT,
+    mime_type TEXT,
+    upload_ready BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -179,9 +182,15 @@ CREATE TABLE IF NOT EXISTS outbox_events (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+ALTER TABLE outbox_events ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+
 CREATE INDEX IF NOT EXISTS idx_outbox_due
 ON outbox_events (next_run_at)
 WHERE status IN ('pending', 'failed');
+
+CREATE INDEX IF NOT EXISTS idx_outbox_unpublished
+ON outbox_events (created_at)
+WHERE published_at IS NULL AND status IN ('pending', 'failed');
 
 CREATE TABLE IF NOT EXISTS page_chunks (
     id BIGSERIAL PRIMARY KEY,
@@ -269,8 +278,11 @@ CREATE TABLE IF NOT EXISTS usage_events (
     latency_ms INT NOT NULL DEFAULT 0,
     cache_hit BOOLEAN NOT NULL DEFAULT FALSE,
     ok BOOLEAN NOT NULL DEFAULT TRUE,
+    model TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+ALTER TABLE usage_events ADD COLUMN IF NOT EXISTS model TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_usage_events_workspace
 ON usage_events (workspace_id, created_at DESC);
@@ -300,7 +312,7 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     page_id UUID REFERENCES workspace_pages(id) ON DELETE SET NULL,
     block_id UUID,
     filename TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('pdf', 'markdown')),
+    kind TEXT NOT NULL CHECK (kind IN ('pdf', 'markdown', 'docx', 'pptx')),
     byte_size INT NOT NULL,
     storage_path TEXT NOT NULL,
     sha256 TEXT NOT NULL,
@@ -309,6 +321,10 @@ CREATE TABLE IF NOT EXISTS workspace_files (
     chunk_count INT NOT NULL DEFAULT 0,
     error TEXT,
     created_by UUID,
+    object_key TEXT,
+    mime_type TEXT,
+    upload_mode TEXT,
+    upload_status TEXT NOT NULL DEFAULT 'ready' CHECK (upload_status IN ('pending', 'ready')),
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -319,4 +335,23 @@ ON workspace_files (page_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_workspace_files_queue
 ON workspace_files (created_at)
 WHERE status = 'queued';
+
+ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS object_key TEXT;
+ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS mime_type TEXT;
+ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS upload_mode TEXT;
+ALTER TABLE workspace_files ADD COLUMN IF NOT EXISTS upload_status TEXT NOT NULL DEFAULT 'ready';
+ALTER TABLE workspace_files DROP CONSTRAINT IF EXISTS workspace_files_kind_check;
+ALTER TABLE workspace_files ADD CONSTRAINT workspace_files_kind_check
+CHECK (kind IN ('pdf', 'markdown', 'docx', 'pptx'));
+ALTER TABLE workspace_files DROP CONSTRAINT IF EXISTS workspace_files_upload_status_check;
+ALTER TABLE workspace_files ADD CONSTRAINT workspace_files_upload_status_check
+CHECK (upload_status IN ('pending', 'ready'));
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS object_key TEXT;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS mime_type TEXT;
+ALTER TABLE ingestion_jobs ADD COLUMN IF NOT EXISTS upload_ready BOOLEAN NOT NULL DEFAULT TRUE;
+CREATE INDEX IF NOT EXISTS idx_workspace_files_object
+ON workspace_files (object_key)
+WHERE object_key IS NOT NULL;
+
+ALTER TABLE workspace_pages ADD COLUMN IF NOT EXISTS yjs_state BYTEA;
 

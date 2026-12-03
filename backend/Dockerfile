@@ -15,6 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+COPY requirements-async.txt .
+RUN pip install --no-cache-dir -r requirements-async.txt
+
 COPY . .
 
 EXPOSE 8000

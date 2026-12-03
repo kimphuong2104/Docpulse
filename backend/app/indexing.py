@@ -16,6 +16,8 @@ from psycopg.types.json import Json
 
 from app.db import connect
 from app.security import redact
+from app.statusbus import publish_index
+from app.tracing import capture_traceparent, span
 
 
 def text_from_blocks(title: str, blocks: list[dict[str, Any]]) -> str:
@@ -42,6 +44,31 @@ def content_hash(plain: str) -> str:
     return hashlib.sha256(plain.encode()).hexdigest()
 
 
+def enqueue_event(
+    cur,
+    *,
+    event_type: str,
+    aggregate_id: str,
+    idempotency_key: str,
+    payload: dict[str, Any],
+    trace_id: str,
+) -> None:
+    body = dict(payload)
+    parent = capture_traceparent()
+    if parent:
+        body["traceparent"] = parent
+    cur.execute(
+        """
+        INSERT INTO outbox_events (
+            event_type, aggregate_id, idempotency_key, payload, trace_id
+        )
+        VALUES (%s, %s, %s, %s, %s)
+        ON CONFLICT (idempotency_key) DO NOTHING
+        """,
+        (event_type, aggregate_id, idempotency_key, Json(body), trace_id),
+    )
+
+
 def enqueue_index(
     cur,
     *,
@@ -56,20 +83,13 @@ def enqueue_index(
         return
     digest = content_hash(plain)
     key = f"page.index:{page_id}:{version}:{digest[:16]}"
-    cur.execute(
-        """
-        INSERT INTO outbox_events (
-            event_type, aggregate_id, idempotency_key, payload, trace_id
-        )
-        VALUES ('page.index.requested', %s, %s, %s, %s)
-        ON CONFLICT (idempotency_key) DO NOTHING
-        """,
-        (
-            page_id,
-            key,
-            Json({"page_id": page_id, "workspace_id": workspace_id, "version": version, "content_hash": digest}),
-            trace_id,
-        ),
+    enqueue_event(
+        cur,
+        event_type="page.index.requested",
+        aggregate_id=page_id,
+        idempotency_key=key,
+        payload={"page_id": page_id, "workspace_id": workspace_id, "version": version, "content_hash": digest},
+        trace_id=trace_id,
     )
     cur.execute(
         """
@@ -119,6 +139,7 @@ def recover_stuck_events() -> int:
                 SET status = 'failed',
                     last_error = 'Worker dừng giữa chừng, chạy lại.',
                     next_run_at = CURRENT_TIMESTAMP,
+                    published_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE status = 'processing'
                   AND updated_at < CURRENT_TIMESTAMP - INTERVAL '10 minutes'
@@ -137,7 +158,8 @@ def claim_event() -> dict[str, Any] | None:
                 WITH next_event AS (
                     SELECT id
                     FROM outbox_events
-                    WHERE status IN ('pending', 'failed')
+                    WHERE event_type = 'page.index.requested'
+                      AND status IN ('pending', 'failed')
                       AND next_run_at <= CURRENT_TIMESTAMP
                     ORDER BY next_run_at
                     FOR UPDATE SKIP LOCKED
@@ -165,7 +187,61 @@ def claim_event() -> dict[str, Any] | None:
         "attempt": int(row[3]),
         "max_attempts": int(row[4]),
         "trace_id": row[5],
+        "event_type": "page.index.requested",
+        "idempotency_key": "",
     }
+
+
+def claim_event_by_id(event_id: str, *, redelivered: bool = False) -> dict[str, Any] | None:
+    statuses = "('pending', 'failed', 'processing')" if redelivered else "('pending', 'failed')"
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"""
+                UPDATE outbox_events
+                SET status = 'processing',
+                    attempt = attempt + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s::uuid
+                  AND status IN {statuses}
+                RETURNING id::text, event_type, aggregate_id, payload, attempt, max_attempts,
+                          trace_id, idempotency_key
+                """,
+                (event_id,),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    if not row:
+        return None
+    payload = row[3] if isinstance(row[3], dict) else json.loads(row[3] or "{}")
+    return {
+        "id": row[0],
+        "event_type": row[1],
+        "page_id": row[2],
+        "aggregate_id": row[2],
+        "payload": payload,
+        "attempt": int(row[4]),
+        "max_attempts": int(row[5]),
+        "trace_id": row[6],
+        "idempotency_key": row[7],
+    }
+
+
+def finish_outbox(event_id: str, status: str, error: str | None, delay_s: float = 0) -> None:
+    with connect() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE outbox_events
+                SET status = %s,
+                    last_error = %s,
+                    next_run_at = CURRENT_TIMESTAMP + (%s * INTERVAL '1 second'),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s::uuid
+                """,
+                (status, error, delay_s, event_id),
+            )
+        conn.commit()
 
 
 def _chunks(text: str) -> list[str]:
@@ -273,7 +349,16 @@ def _store_vectors(chunk_ids: list[int], vectors: list[list[float]]) -> None:
         conn.commit()
 
 
-def _finish_event(event_id: str, *, status: str, error: str | None, delay_s: float, page_id: str, vector_ready: bool) -> None:
+def _finish_event(
+    event_id: str,
+    *,
+    status: str,
+    error: str | None,
+    delay_s: float,
+    page_id: str,
+    vector_ready: bool,
+    chunk_count: int | None = None,
+) -> None:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -299,6 +384,10 @@ def _finish_event(event_id: str, *, status: str, error: str | None, delay_s: flo
                 ("indexed" if status == "done" else status, vector_ready, error, page_id),
             )
         conn.commit()
+    label = {"done": "Indexed", "failed": "Failed", "dead": "Failed"}.get(status)
+    code = {"done": "indexed", "failed": "failed", "dead": "dead"}.get(status)
+    if label and code:
+        publish_index(page_id, code, label, chunk_count=chunk_count)
 
 
 def _backoff(attempt: int, message: str) -> float:
@@ -314,22 +403,25 @@ def _retryable(message: str) -> bool:
     return any(marker in message for marker in markers)
 
 
-def process_event(event: dict[str, Any]) -> None:
+def process_event(event: dict[str, Any]) -> tuple[str, float]:
     started = time.perf_counter()
     page_id = event["page_id"]
+    publish_index(page_id, "indexing", "Indexing…")
     loaded = _load_plain(page_id)
     if not loaded:
         _finish_event(event["id"], status="done", error=None, delay_s=0, page_id=page_id, vector_ready=False)
-        return
+        return "done", 0.0
     workspace_id, plain, digest = loaded
     version = int(event["payload"].get("version") or 1)
-    pieces = _chunks(plain)
-    chunk_ids = _write_chunks(page_id, workspace_id, version, digest, pieces)
+    with span("index.chunk", page_id=page_id):
+        pieces = _chunks(plain)
+        chunk_ids = _write_chunks(page_id, workspace_id, version, digest, pieces)
     vector_ready = False
     try:
         from app.ingest import embed_texts
 
-        vectors = embed_texts(pieces)
+        with span("index.embed", page_id=page_id, chunks=len(pieces)):
+            vectors = embed_texts(pieces)
         if len(vectors) != len(chunk_ids):
             raise RuntimeError("Số vector không khớp số đoạn.")
         _store_vectors(chunk_ids, vectors)
@@ -340,15 +432,22 @@ def process_event(event: dict[str, Any]) -> None:
             delay = _backoff(event["attempt"], message)
             _finish_event(event["id"], status="failed", error=message, delay_s=delay, page_id=page_id, vector_ready=False)
             _log(event, "retry", message, started)
-            return
-        final = "dead" if event["attempt"] >= event["max_attempts"] or not _retryable(message) else "failed"
-        if not _retryable(message):
-            final = "dead"
+            return "failed", delay
+        final = "dead"
         _finish_event(event["id"], status=final, error=message, delay_s=0, page_id=page_id, vector_ready=False)
         _log(event, final, message, started)
-        return
-    _finish_event(event["id"], status="done", error=None, delay_s=0, page_id=page_id, vector_ready=vector_ready)
+        return "dead", 0.0
+    _finish_event(
+        event["id"],
+        status="done",
+        error=None,
+        delay_s=0,
+        page_id=page_id,
+        vector_ready=vector_ready,
+        chunk_count=len(pieces),
+    )
     _log(event, "indexed", f"chunks={len(pieces)}", started)
+    return "done", 0.0
 
 
 def _log(event: dict[str, Any], status: str, detail: str, started: float) -> None:
@@ -380,16 +479,27 @@ def replay_event(workspace_id: str, event_id: str) -> dict[str, Any] | None:
                     attempt = 0,
                     last_error = NULL,
                     next_run_at = CURRENT_TIMESTAMP,
+                    published_at = NULL,
                     updated_at = CURRENT_TIMESTAMP
                 WHERE id = %s::uuid
                   AND status IN ('failed', 'dead')
                   AND payload->>'workspace_id' = %s
-                RETURNING id::text, aggregate_id, status, last_error, attempt
+                RETURNING id::text, aggregate_id, status, last_error, attempt, event_type, payload
                 """,
                 (event_id, workspace_id),
             )
             row = cur.fetchone()
+            if row and row[5] == "file.ingest.requested":
+                body = row[6] if isinstance(row[6], dict) else json.loads(row[6] or "{}")
+                cur.execute(
+                    """
+                    UPDATE workspace_files
+                    SET status = 'queued', progress = 0, error = NULL, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s::uuid AND status = 'failed'
+                    """,
+                    (body.get("file_id") or row[1],),
+                )
         conn.commit()
     if not row:
         return None
-    return {"id": row[0], "page_id": row[1], "status": row[2], "error": row[3], "attempt": row[4]}
+    return {"id": row[0], "page_id": row[1], "status": row[2], "error": row[3], "attempt": row[4], "event_type": row[5]}

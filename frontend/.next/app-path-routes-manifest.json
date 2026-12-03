@@ -1,0 +1,11 @@
+{
+  "/_not-found/page": "/_not-found",
+  "/page": "/",
+  "/login/page": "/login",
+  "/register/page": "/register",
+  "/w/[workspaceId]/settings/page": "/w/[workspaceId]/settings",
+  "/w/[workspaceId]/(shell)/page": "/w/[workspaceId]",
+  "/w/[workspaceId]/(shell)/system/page": "/w/[workspaceId]/system",
+  "/w/[workspaceId]/(shell)/p/[pageId]/page": "/w/[workspaceId]/p/[pageId]",
+  "/w/[workspaceId]/(shell)/search/page": "/w/[workspaceId]/search"
+}

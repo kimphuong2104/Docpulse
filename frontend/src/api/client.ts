@@ -62,6 +62,46 @@ function refreshSession(session: Session): Promise<Session | null> {
   return refreshTask;
 }
 
+export function putObject(url: string, file: File, onProgress?: (pct: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && onProgress) onProgress(Math.round((event.loaded / event.total) * 100));
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve();
+      else reject(new Error("Không tải được file lên kho."));
+    };
+    xhr.onerror = () => reject(new Error("Không tải được file lên kho."));
+    xhr.send(file);
+  });
+}
+
+export async function uploadWorkspaceFile(
+  workspaceId: string,
+  file: File,
+  mode: "attach" | "import" | "context",
+  pageId: string | undefined,
+  onProgress?: (pct: number) => void,
+): Promise<Response> {
+  const ticketResponse = await api(`/workspaces/${workspaceId}/files/upload-url`, {
+    method: "POST",
+    body: JSON.stringify({
+      filename: file.name,
+      byte_size: file.size,
+      mime_type: file.type,
+      mode,
+      page_id: pageId ?? null,
+    }),
+  });
+  if (!ticketResponse.ok) return ticketResponse;
+  const ticket = (await ticketResponse.json()) as { file_id: string; upload_url: string };
+  await putObject(ticket.upload_url, file, onProgress);
+  return api(`/workspaces/${workspaceId}/files/${ticket.file_id}/complete`, { method: "POST" });
+}
+
 export function uploadForm(path: string, form: FormData, onProgress?: (pct: number) => void): Promise<Response> {
   const send = (token?: string) =>
     new Promise<XMLHttpRequest>((resolve, reject) => {

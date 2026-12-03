@@ -1,7 +1,10 @@
+"use client";
+
 import { Paperclip, Plus } from "lucide-react";
 import { FormEvent, useEffect, useRef, useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
-import { ago, api, loadSession, readError, uploadForm } from "../api/client";
+import { useNavigate, useParams } from "../lib/navigation";
+import { ago, api, readError, uploadWorkspaceFile } from "../api/client";
+import { CollabEditor, type CollabHandle } from "./CollabEditor";
 
 type FileContent = {
   text?: string;
@@ -45,31 +48,27 @@ type Page = {
 };
 
 type Task = { id: string; title: string; status: string; priority: string; area: string };
-type Citation = { page_id: string; title: string; snippet: string; pdf_page?: number };
+type Citation = { source_id?: number; page_id: string; title: string; snippet: string; pdf_page?: number };
+type Proposal = { block_id: string; before: string; after: string; reason: string };
 type Done = {
   model?: string;
+  route?: string;
   latency_ms?: number;
   ttft_ms?: number;
   tokens?: number;
   cache_hit?: boolean;
   grounded?: boolean;
   citations?: Citation[];
+  proposals?: Proposal[];
 };
 type Attachment = { id: string; pageId: string; filename: string; status: string; chunkCount: number; error?: string | null };
 
 const STATUSES = ["Todo", "In Progress", "In Review", "Completed"];
 
 const COMMANDS = [
-  { command: "/file", label: "File", accept: ".pdf,.md,.markdown,application/pdf,text/markdown" },
-  { command: "/pdf", label: "PDF", accept: ".pdf,application/pdf" },
+  { command: "/file", label: "File", accept: ".pdf,.docx,.pptx,.md,.markdown" },
+  { command: "/pdf", label: "PDF", accept: ".pdf,.docx,.pptx,.md,.markdown" },
 ];
-
-function formatSize(bytes?: number): string {
-  const size = bytes || 0;
-  if (size < 1024) return `${size} B`;
-  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
-  return `${(size / 1024 / 1024).toFixed(1)} MB`;
-}
 
 export function Editor() {
   const { workspaceId = "", pageId = "" } = useParams();
@@ -77,21 +76,22 @@ export function Editor() {
   const [page, setPage] = useState<Page | null>(null);
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [view, setView] = useState<"table" | "board">("table");
   const [error, setError] = useState("");
   const [prompt, setPrompt] = useState("");
   const [answer, setAnswer] = useState("");
   const [meta, setMeta] = useState<Done | null>(null);
+  const [proposals, setProposals] = useState<Proposal[]>([]);
+  const [askMode, setAskMode] = useState<"answer" | "edit">("answer");
   const [asking, setAsking] = useState(false);
   const [live, setLive] = useState(false);
+  const [liveIndex, setLiveIndex] = useState("");
   const [command, setCommand] = useState("");
   const [dragging, setDragging] = useState(false);
   const [pending, setPending] = useState<{ name: string; pct: number } | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const dirty = useRef(false);
-  const version = useRef(1);
   const pagePicker = useRef<HTMLInputElement>(null);
   const contextPicker = useRef<HTMLInputElement>(null);
+  const collabRef = useRef<CollabHandle>(null);
 
   async function load() {
     const [pageResponse, taskResponse] = await Promise.all([
@@ -105,8 +105,7 @@ export function Editor() {
     const body = (await pageResponse.json()) as Page;
     setPage(body);
     setBlocks(body.blocks);
-    version.current = body.version;
-    dirty.current = false;
+    setLiveIndex("");
     if (taskResponse.ok) {
       const taskBody = (await taskResponse.json()) as { tasks: Task[] };
       setTasks(taskBody.tasks);
@@ -116,55 +115,6 @@ export function Editor() {
   useEffect(() => {
     void load();
   }, [workspaceId, pageId]);
-
-  useEffect(() => {
-    const session = loadSession();
-    if (!session) return;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${proto}//${location.host}/api/ws/${workspaceId}/pages/${pageId}`);
-    socket.onopen = () => socket.send(JSON.stringify({ type: "auth", token: session.access_token }));
-    socket.onmessage = (event) => {
-      const message = JSON.parse(event.data) as { type?: string };
-      if (message.type === "ready") setLive(true);
-      if (message.type === "changed" && !dirty.current) void load();
-    };
-    socket.onclose = () => setLive(false);
-    const ping = window.setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "ping" }));
-    }, 15000);
-    return () => {
-      window.clearInterval(ping);
-      socket.close();
-    };
-  }, [workspaceId, pageId]);
-
-  async function persist(next: Block[]) {
-    const response = await api(`/workspaces/${workspaceId}/pages/${pageId}/blocks`, {
-      method: "PUT",
-      body: JSON.stringify({
-        version: version.current,
-        blocks: next.map((block) => ({ id: block.id, type: block.type, content: block.content })),
-      }),
-    });
-    if (response.status === 409) {
-      setError("Trang đã được lưu ở một phiên khác.");
-      await load();
-      return;
-    }
-    if (!response.ok) {
-      setError(await readError(response));
-      return;
-    }
-    const body = (await response.json()) as Page;
-    version.current = body.version;
-    setPage(body);
-    dirty.current = false;
-  }
-
-  function editText(id: string, text: string) {
-    dirty.current = true;
-    setBlocks((current) => current.map((block) => (block.id === id ? { ...block, content: { ...block.content, text } } : block)));
-  }
 
   async function rename(title: string) {
     const response = await api(`/workspaces/${workspaceId}/pages/${pageId}`, {
@@ -195,21 +145,14 @@ export function Editor() {
   function applyPage(body: Page) {
     setPage(body);
     setBlocks(body.blocks);
-    version.current = body.version;
-    dirty.current = false;
   }
 
   async function sendFiles(list: FileList | File[], mode: "attach" | "context") {
-    if (dirty.current) await persist(blocks);
     for (const file of Array.from(list)) {
       setPending({ name: file.name, pct: 0 });
-      const form = new FormData();
-      form.append("file", file);
-      form.append("mode", mode);
-      form.append("page_id", pageId);
       let response: Response;
       try {
-        response = await uploadForm(`/workspaces/${workspaceId}/files`, form, (pct) => setPending({ name: file.name, pct }));
+        response = await uploadWorkspaceFile(workspaceId, file, mode, pageId, (pct) => setPending({ name: file.name, pct }));
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "Không gửi được file.");
         setPending(null);
@@ -220,9 +163,22 @@ export function Editor() {
         setPending(null);
         return;
       }
-      const body = (await response.json()) as { file: { id: string; page_id: string; filename: string; status: string; chunk_count: number; error?: string | null }; page: Page };
-      if (mode === "attach") applyPage(body.page);
-      else {
+      const body = (await response.json()) as {
+        file: { id: string; block_id?: string; page_id: string; filename: string; status: string; chunk_count: number; byte_size?: number; kind?: string; error?: string | null };
+        page: Page;
+      };
+      if (mode === "attach") {
+        applyPage(body.page);
+        collabRef.current?.insertFile({
+          blockId: body.file.block_id || crypto.randomUUID(),
+          id: body.file.id,
+          filename: body.file.filename,
+          kind: body.file.kind,
+          status: body.file.status,
+          byteSize: body.file.byte_size,
+          chunkCount: body.file.chunk_count,
+        });
+      } else {
         setAttachments((current) => [
           ...current,
           { id: body.file.id, pageId: body.file.page_id, filename: body.file.filename, status: body.file.status, chunkCount: body.file.chunk_count, error: body.file.error },
@@ -244,6 +200,13 @@ export function Editor() {
           const response = await api(`/workspaces/${workspaceId}/files/${id}`);
           if (!response.ok) continue;
           const file = (await response.json()) as { id: string; status: string; chunk_count: number; progress: number; error?: string | null; filename: string };
+          collabRef.current?.updateFile(file.id, {
+            status: file.status,
+            chunkCount: file.chunk_count,
+            progress: file.progress,
+            error: file.error || "",
+            filename: file.filename,
+          });
           setBlocks((current) =>
             current.map((block) =>
               block.content.file_id === file.id && !block.content.pdf_page
@@ -274,16 +237,24 @@ export function Editor() {
     navigate(`/w/${workspaceId}/p/${citation.page_id}${citation.pdf_page ? `#pdf-${citation.pdf_page}` : ""}`);
   }
 
-  async function ask(event: FormEvent) {
+  async function ask(event: FormEvent, mode: "answer" | "edit" = "answer") {
     event.preventDefault();
     if (prompt.trim().length < 2) return;
+    setAskMode(mode);
     setAsking(true);
     setAnswer("");
     setMeta(null);
+    setProposals([]);
     setError("");
     const response = await api(`/workspaces/${workspaceId}/ai/stream`, {
       method: "POST",
-      body: JSON.stringify({ prompt, page_id: pageId, scope: "page", attachment_page_ids: attachments.map((item) => item.pageId) }),
+      body: JSON.stringify({
+        prompt,
+        page_id: pageId,
+        scope: "page",
+        attachment_page_ids: attachments.map((item) => item.pageId),
+        mode,
+      }),
     });
     if (!response.ok || !response.body) {
       setError(await readError(response));
@@ -305,34 +276,38 @@ export function Editor() {
         if (!name || !dataLine) continue;
         const data = JSON.parse(dataLine) as Done & { text?: string; detail?: string };
         if (name === "token" && data.text) setAnswer((current) => current + data.text);
-        if (name === "done") setMeta(data);
+        if (name === "done") {
+          setMeta(data);
+          setProposals(data.proposals || []);
+        }
         if (name === "error" && data.detail) setError(data.detail);
       }
     }
     setAsking(false);
   }
 
-  async function accept() {
-    const additions: Block[] = answer
+  function acceptProposal(item: Proposal) {
+    collabRef.current?.replaceText(item.block_id, item.after);
+    setProposals((current) => current.filter((proposal) => proposal.block_id !== item.block_id));
+  }
+
+  function rejectProposal(item: Proposal) {
+    setProposals((current) => current.filter((proposal) => proposal.block_id !== item.block_id));
+  }
+
+  function accept() {
+    const lines = answer
       .split(/\n+/)
       .map((text) => text.trim())
-      .filter(Boolean)
-      .map((text) => ({
-        id: crypto.randomUUID(),
-        type: "paragraph",
-        position: 0,
-        content: { text, checked: false, view: "table", rows: [], source: "" },
-      }));
-    const next = [...blocks, ...additions];
-    dirty.current = true;
-    setBlocks(next);
-    await persist(next);
+      .filter(Boolean);
+    collabRef.current?.insertParagraphs(lines);
     setAnswer("");
     setMeta(null);
   }
 
-  const columns = STATUSES.filter((status) => tasks.some((task) => task.status === status));
-  const indexLabel = !page
+  const indexLabel = liveIndex
+    ? liveIndex
+    : !page
     ? "Loading"
     : page.vector_ready
       ? `Vectors ready · ${page.chunk_count} chunks · ${ago(page.indexed_at)}`
@@ -353,7 +328,7 @@ export function Editor() {
           if (event.dataTransfer.files.length) void sendFiles(event.dataTransfer.files, "attach");
         }}
       >
-        {dragging && <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-3xl border-2 border-dashed border-[#5b4dff] bg-white/80 text-sm text-[#5b4dff]">Drop a PDF or Markdown file</div>}
+        {dragging && <div className="pointer-events-none absolute inset-3 z-10 flex items-center justify-center rounded-3xl border-2 border-dashed border-[#5b4dff] bg-white/80 text-sm text-[#5b4dff]">Drop a PDF, Word, PowerPoint, or Markdown file</div>}
         <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-xs font-medium text-amber-700">{page?.icon} {page?.properties.status || "Draft"}</span>
         <input
           value={page?.title ?? ""}
@@ -367,7 +342,7 @@ export function Editor() {
           <span className="text-stone-400">Index</span>
           <span className={page?.vector_ready ? "text-emerald-600" : "text-amber-600"}>{indexLabel}</span>
           <span className="text-stone-400">Sync</span>
-          <span>{live ? "Channel open" : "Channel closed"}</span>
+          <span>{live ? "Live" : "Connecting"}</span>
           <span className="text-stone-400">Tags</span>
           <span className="space-x-1 text-xs">
             {(page?.properties.tags ?? []).map((tag) => (
@@ -376,61 +351,28 @@ export function Editor() {
           </span>
         </div>
         {page?.index_error && <p className="mt-3 max-w-3xl text-sm text-rose-600">{page.index_error}</p>}
-        <div className="mt-6 max-w-3xl space-y-3">
-          {blocks.map((block) =>
-            block.type === "file" ? (
-              <FileCard key={block.id} block={block} />
-            ) : block.content.source === "tasks" || block.type === "database" ? (
-              <section key={block.id} className="rounded-2xl border border-[#eceaf3] bg-white">
-                <div className="flex items-center justify-between border-b border-[#eceaf3] px-4 py-3">
-                  <p className="font-medium">{block.content.text || "Tasks"}</p>
-                  <div className="flex gap-1 text-sm">
-                    <button type="button" onClick={() => setView("table")} className={`rounded-lg px-3 py-1 ${view === "table" ? "bg-[#f4f3fb]" : ""}`}>Table View</button>
-                    <button type="button" onClick={() => setView("board")} className={`rounded-lg px-3 py-1 ${view === "board" ? "bg-[#f4f3fb]" : ""}`}>Kanban Board</button>
-                  </div>
-                </div>
-                {view === "table" ? (
-                  <table className="w-full text-sm">
-                    <tbody>
-                      {tasks.map((task) => (
-                        <tr key={task.id} className="border-t border-[#f4f3fb]">
-                          <td className="px-4 py-2">{task.title}</td>
-                          <td className="px-2 text-stone-500">{task.priority}</td>
-                          <td className="px-2">
-                            <button type="button" onClick={() => void cycle(task)} className="text-[#5b4dff]">{task.status}</button>
-                          </td>
-                          <td className="px-4 text-stone-400">{task.area}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                ) : (
-                  <div className="grid grid-cols-2 gap-3 p-4">
-                    {columns.map((status) => (
-                      <div key={status}>
-                        <p className="text-xs text-stone-400">{status}</p>
-                        {tasks.filter((task) => task.status === status).map((task) => (
-                          <button key={task.id} type="button" onClick={() => void cycle(task)} className="mt-2 block w-full rounded-xl bg-[#f6f5fb] px-3 py-2 text-left text-sm">{task.title}</button>
-                        ))}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </section>
-            ) : (
-              <textarea
-                key={block.id}
-                data-pdf-page={block.content.pdf_page || undefined}
-                value={block.content.text || ""}
-                onChange={(event) => editText(block.id, event.target.value)}
-                onBlur={() => {
-                  if (dirty.current) void persist(blocks);
-                }}
-                rows={block.type.startsWith("heading") ? 1 : 3}
-                className={`w-full resize-none bg-transparent outline-none ${block.type === "heading2" ? "text-2xl font-semibold" : "leading-7 text-stone-700"}`}
-              />
-            ),
+        <div className="mt-6 max-w-3xl">
+          {page && (
+            <CollabEditor
+              key={pageId}
+              ref={collabRef}
+              workspaceId={workspaceId}
+              pageId={pageId}
+              blocks={blocks}
+              tasks={tasks}
+              canWrite={page.role !== "viewer"}
+              onLive={setLive}
+              onIndex={setLiveIndex}
+              onReload={() => void load()}
+              onCycle={(task) => void cycle(task)}
+            />
           )}
+          {blocks.filter((block) => block.content.pdf_page).map((block) => (
+            <div key={block.id} data-pdf-page={block.content.pdf_page || undefined} className="hidden" />
+          ))}
+          {proposals.map((item) => (
+            <ProposalCard key={item.block_id} item={item} onAccept={acceptProposal} onReject={rejectProposal} />
+          ))}
         </div>
         {pending && <FileProgress name={pending.name} pct={pending.pct} />}
         <div className="relative mt-4 max-w-3xl">
@@ -487,14 +429,14 @@ export function Editor() {
           <div className="mt-4 max-w-3xl rounded-2xl border border-violet-100 bg-violet-50/40 p-4">
             <div className="mb-2 flex items-center justify-between text-sm">
               <span className="font-medium text-[#5b4dff]">AI proposal</span>
-              <span className="rounded-md bg-white px-2 py-0.5 text-xs text-stone-400">{meta?.model || "streaming"}{meta?.cache_hit ? " · cache" : ""}</span>
+              <span className="rounded-md bg-white px-2 py-0.5 text-xs text-stone-400">{meta?.model || "streaming"}{meta?.route ? ` · ${meta.route}` : ""}{meta?.cache_hit ? " · cache" : ""}</span>
             </div>
             <pre className="whitespace-pre-wrap rounded-xl bg-emerald-50 px-4 py-3 font-mono text-sm leading-6 text-emerald-800">{answer}</pre>
             <div className="mt-3 flex items-center gap-3 text-sm">
               <span className="text-stone-400">{meta ? `response ${meta.latency_ms} ms · first token ${meta.ttft_ms} ms · ${meta.tokens} tokens` : "Waiting for the model"}</span>
               <button type="button" onClick={() => { setAnswer(""); setMeta(null); }} className="ml-auto text-stone-500">Discard</button>
-              <button type="button" onClick={() => void ask({ preventDefault() {} } as FormEvent)} className="rounded-lg bg-white px-3 py-1.5">Regenerate</button>
-              <button type="button" onClick={() => void accept()} className="rounded-lg bg-[#5b4dff] px-3 py-1.5 text-white">Accept & Insert</button>
+              <button type="button" onClick={() => void ask({ preventDefault() {} } as FormEvent, askMode)} className="rounded-lg bg-white px-3 py-1.5">Regenerate</button>
+              {askMode === "answer" && <button type="button" onClick={() => void accept()} className="rounded-lg bg-[#5b4dff] px-3 py-1.5 text-white">Accept & Insert</button>}
             </div>
           </div>
         )}
@@ -506,12 +448,12 @@ export function Editor() {
           <p className="text-xs text-stone-400">Copilot answers from this page, then waits for Accept.</p>
         </div>
         <div className="flex-1 overflow-y-auto px-4 py-4 text-sm leading-6 text-stone-600">
-          {answer || "Ask about the saved text on this page. The answer is a proposal until you insert it."}
+          {answer ? <CitedText text={answer} citations={meta?.citations || []} onOpen={openCitation} /> : "Ask about the saved text on this page. The answer cites [Nguồn X] and waits before it changes a block."}
           {!!meta?.citations?.length && (
             <div className="mt-3 flex flex-wrap gap-2">
               {meta.citations.map((citation, index) => (
-                <button key={`${citation.page_id}-${index}`} type="button" onClick={() => openCitation(citation)} className="rounded-full bg-[#f6f5fb] px-2 py-1 text-xs text-[#5b4dff]">
-                  [{index + 1}] {citation.title}{citation.pdf_page ? ` · p.${citation.pdf_page}` : ""}
+                <button key={`${citation.page_id}-${citation.source_id ?? index}`} type="button" onClick={() => openCitation(citation)} className="rounded-full bg-[#f6f5fb] px-2 py-1 text-xs text-[#5b4dff]">
+                  Nguồn {citation.source_id ?? index + 1} · {citation.title}{citation.pdf_page ? ` · p.${citation.pdf_page}` : ""}
                 </button>
               ))}
             </div>
@@ -533,11 +475,12 @@ export function Editor() {
               <Paperclip size={16} />
             </button>
             <button type="submit" disabled={asking} className="flex-1 rounded-xl bg-[#5b4dff] py-2 text-sm text-white disabled:opacity-60">{asking ? "Streaming…" : "Ask"}</button>
+            <button type="button" disabled={asking} onClick={() => void ask({ preventDefault() {} } as FormEvent, "edit")} className="rounded-xl bg-[#f4f3fb] px-3 py-2 text-sm text-[#1c1b29] disabled:opacity-60">Suggest edits</button>
           </div>
           <input
             ref={contextPicker}
             type="file"
-            accept=".pdf,.md,.markdown,application/pdf,text/markdown"
+            accept=".pdf,.docx,.pptx,.md,.markdown"
             hidden
             onChange={(event) => {
               if (event.target.files?.length) void sendFiles(event.target.files, "context");
@@ -550,31 +493,44 @@ export function Editor() {
   );
 }
 
-function fileBadge(status: string, chunks: number, error?: string | null): string {
-  if (status === "failed") return error || "Failed";
-  if (status === "queued" || status === "parsing") return "Parsing PDF…";
-  if (chunks > 0) return `Indexed • ${chunks} chunks`;
-  return "Indexing…";
+function CitedText({ text, citations, onOpen }: { text: string; citations: Citation[]; onOpen: (citation: Citation) => void }) {
+  const parts = text.split(/(\[Nguồn\s+\d+\])/g);
+  return (
+    <p className="whitespace-pre-wrap">
+      {parts.map((part, index) => {
+        const match = part.match(/^\[Nguồn\s+(\d+)\]$/);
+        if (!match) return <span key={index}>{part}</span>;
+        const source = Number(match[1]);
+        const citation = citations.find((item) => item.source_id === source) || citations[source - 1];
+        return (
+          <button key={index} type="button" onClick={() => citation && onOpen(citation)} className="mx-0.5 rounded bg-white px-1 text-[#5b4dff]">
+            {part}
+          </button>
+        );
+      })}
+    </p>
+  );
 }
 
-function FileCard({ block }: { block: Block }) {
-  const content = block.content;
+function ProposalCard({ item, onAccept, onReject }: { item: Proposal; onAccept: (item: Proposal) => void; onReject: (item: Proposal) => void }) {
   return (
-    <section className="rounded-2xl border border-[#eceaf3] bg-white px-4 py-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <p className="truncate text-sm font-medium">{content.filename || content.text || "File"}</p>
-          <p className="text-xs text-stone-400">{formatSize(content.byte_size)} · {content.kind === "pdf" ? "PDF" : "Markdown"}</p>
-        </div>
-        <span className={`shrink-0 rounded-full px-2 py-1 text-xs ${content.status === "failed" ? "bg-rose-50 text-rose-600" : "bg-violet-50 text-[#5b4dff]"}`}>
-          {fileBadge(content.status || "", content.chunk_count || 0, content.error)}
-        </span>
+    <div className="mt-2 rounded-xl border border-violet-100 bg-white p-3 text-sm">
+      <p className="text-xs text-stone-400">{item.reason || "Suggested replacement"}</p>
+      <p className="mt-1 text-rose-700 line-through">{item.before}</p>
+      <p className="mt-1 text-emerald-700">{item.after}</p>
+      <div className="mt-2 flex gap-2">
+        <button type="button" onClick={() => onAccept(item)} className="rounded-lg bg-[#5b4dff] px-2 py-1 text-xs text-white">Accept</button>
+        <button type="button" onClick={() => onReject(item)} className="rounded-lg bg-[#f4f3fb] px-2 py-1 text-xs">Reject</button>
       </div>
-      {content.status !== "indexed" && content.status !== "failed" && (
-        <div className="mt-2 h-1 rounded-full bg-[#f4f3fb]"><div className="h-1 rounded-full bg-[#5b4dff]" style={{ width: `${content.progress || 15}%` }} /></div>
-      )}
-    </section>
+    </div>
   );
+}
+
+function fileBadge(status: string, chunks: number, error?: string | null): string {
+  if (status === "failed") return error || "Failed";
+  if (status === "queued" || status === "parsing") return "Parsing…";
+  if (chunks > 0) return `Indexed • ${chunks} chunks`;
+  return "Indexing…";
 }
 
 function FileProgress({ name, pct }: { name: string; pct: number }) {

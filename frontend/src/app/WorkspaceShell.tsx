@@ -1,19 +1,21 @@
+"use client";
+
 import type { ReactNode } from "react";
 import { Activity, ChevronDown, FileText, Home, Plus, Search, Settings, Share2, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { NavLink, Outlet, useLocation, useNavigate, useParams } from "react-router-dom";
-import { api, initials, loadSession, readError, uploadForm } from "../api/client";
+import { Link, useNavigate, useParams, usePathname } from "../lib/navigation";
+import { api, initials, loadSession, readError, uploadWorkspaceFile } from "../api/client";
 import { SearchModal } from "./SearchModal";
 
 type PageLink = { id: string; title: string; icon: string; favorite: boolean };
 type Member = { display_name: string; initials: string };
 
-export function WorkspaceShell() {
+export function WorkspaceShell({ children }: { children: ReactNode }) {
   const { workspaceId = "", pageId } = useParams();
-  const location = useLocation();
+  const pathname = usePathname();
   const navigate = useNavigate();
   const session = loadSession();
-  const [searchOpen, setSearchOpen] = useState(location.pathname.endsWith("/search"));
+  const [searchOpen, setSearchOpen] = useState(pathname.endsWith("/search"));
   const [open, setOpen] = useState(true);
   const [pages, setPages] = useState<PageLink[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
@@ -25,8 +27,8 @@ export function WorkspaceShell() {
   const current = pages.find((page) => page.id === pageId);
 
   useEffect(() => {
-    setSearchOpen(location.pathname.endsWith("/search"));
-  }, [location.pathname]);
+    setSearchOpen(pathname.endsWith("/search"));
+  }, [pathname]);
 
   useEffect(() => {
     function onKey(event: KeyboardEvent) {
@@ -68,11 +70,8 @@ export function WorkspaceShell() {
     let lastPage = "";
     for (const file of queued) {
       setImports((current) => [...current.filter((item) => item.name !== file.name), { name: file.name, pct: 0, detail: "Uploading" }]);
-      const form = new FormData();
-      form.append("file", file);
-      form.append("mode", "import");
       try {
-        const response = await uploadForm(`/workspaces/${workspaceId}/files`, form, (pct) => {
+        const response = await uploadWorkspaceFile(workspaceId, file, "import", undefined, (pct) => {
           setImports((current) => current.map((item) => (item.name === file.name ? { ...item, pct } : item)));
         });
         if (!response.ok) {
@@ -143,7 +142,7 @@ export function WorkspaceShell() {
               <p className="mt-1 text-stone-400">{item.pct < 100 ? `${item.pct}%` : item.detail}</p>
             </div>
           ))}
-          <input ref={importRef} type="file" accept=".pdf,.md,.markdown,application/pdf,text/markdown" multiple hidden onChange={(event) => void importFiles(event.target.files)} />
+          <input ref={importRef} type="file" accept=".pdf,.docx,.pptx,.md,.markdown" multiple hidden onChange={(event) => void importFiles(event.target.files)} />
           <div className="grid grid-cols-2 gap-2">
             <button type="button" onClick={() => void createPage()} className="flex items-center justify-center gap-1 rounded-xl bg-white py-2 text-sm shadow-sm">
               <Plus size={14} /> New Page
@@ -174,7 +173,7 @@ export function WorkspaceShell() {
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-hidden">
-          <Outlet />
+          {children}
         </div>
       </div>
       <SearchModal open={searchOpen} onClose={() => setSearchOpen(false)} />
@@ -183,15 +182,14 @@ export function WorkspaceShell() {
 }
 
 function SideLink({ to, icon, label, end = false }: { to: string; icon: ReactNode; label: string; end?: boolean }) {
+  const pathname = usePathname();
+  const active = end ? pathname === to : pathname === to || pathname.startsWith(`${to}/`);
   return (
-    <NavLink
+    <Link
       to={to}
-      end={end}
-      className={({ isActive }) =>
-        `flex items-center gap-2 rounded-lg px-2 py-1.5 ${isActive ? "bg-white font-medium shadow-sm" : "text-stone-600 hover:bg-white"}`
-      }
+      className={`flex items-center gap-2 rounded-lg px-2 py-1.5 ${active ? "bg-white font-medium shadow-sm" : "text-stone-600 hover:bg-white"}`}
     >
       {icon} <span className="truncate">{label}</span>
-    </NavLink>
+    </Link>
   );
 }
